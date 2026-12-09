@@ -380,7 +380,7 @@ namespace BigMagnifier
             for (int i = 0; i < Settings.ShapeNames.Length; i++)
             {
                 int idx = i;
-                var item = new ToolStripMenuItem(Settings.ShapeNames[i]);
+                var item = new ToolStripMenuItem("　" + Settings.ShapeNames[i]);   // 往內縮，看得出是「形狀」底下的選項
                 item.Tag = idx;
                 if (idx == Settings.ShapeCustom)
                     item.Click += delegate { StartDragSize(); };
@@ -675,13 +675,17 @@ namespace BigMagnifier
             return p.X >= gLx + inset && p.X < gLx + gW - inset && p.Y >= gLy + inset && p.Y < gLy + gH - inset;
         }
 
-        // 把手拖拉：移動鏡片（放大的區域不變）
+        // 把手拖拉：移動鏡片，放大的內容也跟著換成鏡片底下的區域
         public Point LensLocation { get { return new Point(gLx, gLy); } }
 
         public void MoveLensTo(Point p)
         {
+            Rectangle vs = SystemInformation.VirtualScreen;
+            p = new Point(Clamp(p.X, vs.Left, vs.Right - gW), Clamp(p.Y, vs.Top, vs.Bottom - gH));
             hasLensPos = true;
             lensPos = p;
+            // 鏡片可以排除在截圖外時，放大的就是鏡片正下方的內容；不行的話維持原本的區域（避免截到自己）
+            if (excludedFromCapture) frozenAt = new Point(p.X + gW / 2, p.Y + gH / 2);
             UpdateFrame();
         }
 

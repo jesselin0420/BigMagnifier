@@ -408,7 +408,7 @@ class MagnifierLens {
         Clutter.get_default_backend().get_default_seat().uninhibit_unfocus();
     }
 
-    // ── 固定時：拖拉把手移動放大鏡（放大的區域不變） ──
+    // ── 固定時：拖拉把手移動放大鏡，放大的內容跟著換成鏡片底下的區域 ──
     _onHandlePress(event) {
         if (this._state !== 'pinned' || event.get_button() !== Clutter.BUTTON_PRIMARY || !this._geom)
             return Clutter.EVENT_PROPAGATE;
@@ -428,10 +428,12 @@ class MagnifierLens {
         const type = event.type();
         if (type === Clutter.EventType.MOTION) {
             const [px, py] = event.get_coords();
-            this._lensPos = [
-                this._drag.lens[0] + px - this._drag.start[0],
-                this._drag.lens[1] + py - this._drag.start[1],
-            ];
+            const g = this._geom;
+            const lx = clamp(this._drag.lens[0] + px - this._drag.start[0], 0, global.stage.width - g.w);
+            const ly = clamp(this._drag.lens[1] + py - this._drag.start[1], 0, global.stage.height - g.h);
+            this._lensPos = [lx, ly];
+            // 放大的內容跟著鏡片走：改放大鏡片正下方的區域
+            this._pinPoint = [lx + g.w / 2, ly + g.h / 2];
             this._relayout();
             return Clutter.EVENT_STOP;
         }
@@ -913,6 +915,7 @@ class MagnifierIndicator extends PanelMenu.Button {
         sub._eq = eq;
         for (const [label, value] of choices) {
             const item = new PopupMenu.PopupMenuItem(label);
+            item.style = 'padding-left: 2.5em;';   // 往內縮，看得出是這個分類底下的選項
             item.connect('activate', () => {
                 setter(value);
                 this._refresh();
