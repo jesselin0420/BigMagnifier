@@ -1,10 +1,24 @@
 #!/bin/bash
-# 安裝 BigMagnifier 放大鏡（GNOME 擴充功能）
-set -e
+# 安裝 BigMagnifier 放大鏡（GNOME 擴充功能）到目前的使用者
+#
+# 用法：  ./install.sh        （不要加 sudo）
+set -euo pipefail
+cd "$(dirname "$0")"
+
 UUID="bigmagnifier@jesselin0420.github.io"
-SRC="$(cd "$(dirname "$0")" && pwd)/$UUID"
+SRC="$UUID"
 DEST="$HOME/.local/share/gnome-shell/extensions/$UUID"
 
+if [[ $EUID -eq 0 ]]; then
+    echo "請不要用 sudo 執行，直接打： ./install.sh"
+    echo "（用 sudo 會裝到系統管理員帳號底下，你的帳號用不到）"
+    exit 1
+fi
+
+# 先檢查程式（同 build.sh 的前兩步，但不打包）
+glib-compile-schemas --strict --dry-run "$SRC/schemas"
+
+echo "複製檔案到 $DEST"
 mkdir -p "$DEST/schemas"
 cp "$SRC/metadata.json" "$SRC/extension.js" "$SRC/prefs.js" "$DEST/"
 cp "$SRC/schemas/"*.gschema.xml "$DEST/schemas/"
@@ -24,4 +38,5 @@ fi
 
 echo
 echo "安裝完成！"
-echo "請「登出再登入」一次，之後按住滑鼠右鍵不放就會出現放大鏡。"
+echo "請「登出再登入」一次（Ubuntu 要重新登入才會載入新的程式），"
+echo "之後按住滑鼠右鍵不放就會出現放大鏡。"
