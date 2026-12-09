@@ -116,8 +116,11 @@ namespace BigMagnifier
         const int HoldMs = 250;                         // 按住超過這個時間才算「叫出放大鏡」
         static readonly IntPtr Magic = new IntPtr(0x4D41474E); // 標記我們自己補送的右鍵
 
-        enum State { Idle, Pending, Magnifying }
+        enum State { Idle, Pending, Magnifying, Pinned }
         State state = State.Idle;
+        bool wasPinned;          // 按下右鍵前是不是「固定」狀態
+        bool pinRequested;       // 按住右鍵時點了左鍵 → 放開後固定
+        bool swallowLeftUp;      // 吃掉切換固定那一下的左鍵放開
 
         readonly Native.LowLevelMouseProc hookProc;     // 必須存成欄位，避免被 GC 回收
         IntPtr hook;
@@ -145,7 +148,7 @@ namespace BigMagnifier
 
             BuildTray();
             tray.ShowBalloonTip(5000, "放大鏡已啟動",
-                "按住滑鼠右鍵不放 → 放大鏡出現\n轉滾輪 → 調整倍率\n放開右鍵 → 放大鏡消失",
+                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時點左鍵 → 固定（可以編輯）\n放開右鍵 → 消失（固定時要再長按右鍵）",
                 ToolTipIcon.Info);
         }
 
@@ -155,6 +158,8 @@ namespace BigMagnifier
             if (state == State.Pending)
             {
                 state = State.Magnifying;
+                pinRequested = false;
+                lens.SetPinned(false);
                 lens.ShowLens();
             }
         }
@@ -172,8 +177,9 @@ namespace BigMagnifier
                     switch (msg)
                     {
                         case Native.WM_RBUTTONDOWN:
-                            if (state == State.Idle)
+                            if (state == State.Idle || state == State.Pinned)
                             {
+                                wasPinned = state == State.Pinned;
                                 state = State.Pending;
                                 holdTimer.Stop();
                                 holdTimer.Start();
@@ -185,14 +191,47 @@ namespace BigMagnifier
                             {
                                 // 短按：補送一次正常的右鍵，讓右鍵選單照常出現
                                 holdTimer.Stop();
-                                state = State.Idle;
+                                state = wasPinned ? State.Pinned : State.Idle;
                                 lens.BeginInvoke(new Action(ReplayRightClick));
                                 return new IntPtr(1);
                             }
                             if (state == State.Magnifying)
                             {
-                                state = State.Idle;
-                                lens.BeginInvoke(new Action(lens.HideLens));
+                                if (pinRequested)
+                                {
+                                    // 固定：放大鏡留著、跟著滑鼠，滑鼠鍵盤都照常操作底下的程式
+                                    state = State.Pinned;
+                                    lens.BeginInvoke(new Action(delegate { lens.ShowLabel("已固定｜長按右鍵關閉", 2500); }));
+                                }
+                                else
+                                {
+                                    state = State.Idle;
+                                    lens.BeginInvoke(new Action(lens.HideLens));
+                                }
+                                return new IntPtr(1);
+                            }
+                            break;
+
+                        case Native.WM_LBUTTONDOWN:
+                            if (state == State.Magnifying)
+                            {
+                                // 按住右鍵時點左鍵 → 切換「固定」
+                                pinRequested = !pinRequested;
+                                swallowLeftUp = true;
+                                bool pin = pinRequested;
+                                lens.BeginInvoke(new Action(delegate
+                                {
+                                    lens.SetPinned(pin);
+                                    lens.ShowLabel(pin ? "固定" : "取消固定", 1200);
+                                }));
+                                return new IntPtr(1);
+                            }
+                            break;
+
+                        case Native.WM_LBUTTONUP:
+                            if (swallowLeftUp)
+                            {
+                                swallowLeftUp = false;
                                 return new IntPtr(1);
                             }
                             break;
@@ -330,7 +369,9 @@ namespace BigMagnifier
         readonly ImageAttributes edgeFix = new ImageAttributes();
         bool excludedFromCapture;
         Point cursorInShot;
-        DateTime zoomLabelUntil = DateTime.MinValue;
+        DateTime labelUntil = DateTime.MinValue;
+        string labelText = "";
+        bool pinned;
         readonly Font labelFont = new Font("Microsoft JhengHei UI", 28f, FontStyle.Bold);
 
         public Lens()
@@ -389,8 +430,22 @@ namespace BigMagnifier
         {
             Settings.Zoom = Math.Max(Settings.MinZoom, Math.Min(Settings.MaxZoom, Settings.Zoom + delta));
             Settings.Save();
-            zoomLabelUntil = DateTime.Now.AddMilliseconds(1200);
+            ShowLabel(Settings.Zoom.ToString("0.#", CultureInfo.InvariantCulture) + " 倍", 1200);
             if (Visible) UpdateFrame();
+        }
+
+        // 綠色外框＝固定，橘色＝暫時
+        public void SetPinned(bool value)
+        {
+            pinned = value;
+            Invalidate();
+        }
+
+        public void ShowLabel(string text, int ms)
+        {
+            labelText = text;
+            labelUntil = DateTime.Now.AddMilliseconds(ms);
+            Invalidate();
         }
 
         void UpdateFrame()
@@ -470,12 +525,12 @@ namespace BigMagnifier
                 using (var outline = new Pen(Color.Black, 1.5f)) g.DrawPolygon(outline, arrow);
             }
 
-            using (var border = new Pen(Color.FromArgb(255, 140, 0), 5f))
+            using (var border = pinned ? new Pen(Color.FromArgb(0, 200, 83), 6f) : new Pen(Color.FromArgb(255, 140, 0), 5f))
                 g.DrawRectangle(border, 2, 2, W - 5, H - 5);
 
-            if (DateTime.Now < zoomLabelUntil)
+            if (DateTime.Now < labelUntil)
             {
-                string text = Settings.Zoom.ToString("0.#", CultureInfo.InvariantCulture) + " 倍";
+                string text = labelText;
                 SizeF sz = g.MeasureString(text, labelFont);
                 var box = new RectangleF(14, 14, sz.Width + 20, sz.Height + 8);
                 using (var bg = new SolidBrush(Color.FromArgb(220, 0, 0, 0))) g.FillRectangle(bg, box);
@@ -488,6 +543,8 @@ namespace BigMagnifier
     static class Native
     {
         public const int WH_MOUSE_LL = 14;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_LBUTTONUP = 0x0202;
         public const int WM_RBUTTONDOWN = 0x0204;
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSEWHEEL = 0x020A;
