@@ -3,7 +3,7 @@
 // 用法：
 //  - 按住右鍵不放          → 放大鏡出現（暫時）
 //  - 按住時轉滾輪          → 調整倍率
-//  - 按住時點一下左鍵      → 固定（外框變綠）；放開右鍵後放大鏡留著、跟著滑鼠，可以正常點選打字
+//  - 按住時按空白鍵        → 固定（外框變綠）；放開右鍵後放大鏡留著、跟著滑鼠，可以正常點選打字
 //  - 固定時再長按右鍵放開  → 關閉
 //
 // 運作方式：
@@ -170,7 +170,7 @@ class MagnifierLens {
     }
 
     _takeGrab() {
-        // 接管滑鼠：放開右鍵不會點到東西、滾輪只調倍率、左鍵用來切換固定
+        // 接管滑鼠鍵盤：放開右鍵不會點到東西、滾輪只調倍率、空白鍵切換固定
         try {
             this._grab = Main.pushModal(this._root, {actionMode: Shell.ActionMode.POPUP});
             if ((this._grab.get_seat_state() & Clutter.GrabState.POINTER) === 0) {
@@ -259,8 +259,10 @@ class MagnifierLens {
 
         const type = event.type();
 
-        // 按住右鍵時點左鍵 → 切換「固定」
-        if (type === Clutter.EventType.BUTTON_PRESS && event.get_button() === Clutter.BUTTON_PRIMARY) {
+        // 按住右鍵時按空白鍵 → 切換「固定」（按著不放的自動重複不算）
+        if (type === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_space) {
+            if (event.get_flags() & Clutter.EventFlags.FLAG_REPEATED)
+                return Clutter.EVENT_STOP;
             this._pinRequested = !this._pinRequested;
             this._frame.style = this._pinRequested ? FRAME_PINNED : FRAME_TEMP;
             this._showLabel(this._pinRequested ? '固定' : '取消固定', 1200);

@@ -119,10 +119,12 @@ namespace BigMagnifier
         enum State { Idle, Pending, Magnifying, Pinned }
         State state = State.Idle;
         bool wasPinned;          // 按下右鍵前是不是「固定」狀態
-        bool pinRequested;       // 按住右鍵時點了左鍵 → 放開後固定
-        bool swallowLeftUp;      // 吃掉切換固定那一下的左鍵放開
+        bool pinRequested;       // 按住右鍵時按了空白鍵 → 放開後固定
+        bool spaceDown;          // 空白鍵按著（忽略自動重複，並吃掉放開）
 
         readonly Native.LowLevelMouseProc hookProc;     // 必須存成欄位，避免被 GC 回收
+        readonly Native.LowLevelMouseProc keyHookProc;
+        IntPtr keyHook;
         IntPtr hook;
         readonly Lens lens;
         readonly Timer holdTimer;
@@ -141,6 +143,8 @@ namespace BigMagnifier
 
             hookProc = HookCallback;
             hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, hookProc, Native.GetModuleHandle(null), 0);
+            keyHookProc = KeyHookCallback;
+            keyHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, keyHookProc, Native.GetModuleHandle(null), 0);
             if (hook == IntPtr.Zero)
             {
                 MessageBox.Show("無法攔截滑鼠，放大鏡無法啟動。", "放大鏡", MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -148,7 +152,7 @@ namespace BigMagnifier
 
             BuildTray();
             tray.ShowBalloonTip(5000, "放大鏡已啟動",
-                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時點左鍵 → 固定（可以編輯）\n放開右鍵 → 消失（固定時要再長按右鍵）",
+                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時按空白鍵 → 固定（可以編輯）\n放開右鍵 → 消失（固定時要再長按右鍵）",
                 ToolTipIcon.Info);
         }
 
@@ -212,30 +216,6 @@ namespace BigMagnifier
                             }
                             break;
 
-                        case Native.WM_LBUTTONDOWN:
-                            if (state == State.Magnifying)
-                            {
-                                // 按住右鍵時點左鍵 → 切換「固定」
-                                pinRequested = !pinRequested;
-                                swallowLeftUp = true;
-                                bool pin = pinRequested;
-                                lens.BeginInvoke(new Action(delegate
-                                {
-                                    lens.SetPinned(pin);
-                                    lens.ShowLabel(pin ? "固定" : "取消固定", 1200);
-                                }));
-                                return new IntPtr(1);
-                            }
-                            break;
-
-                        case Native.WM_LBUTTONUP:
-                            if (swallowLeftUp)
-                            {
-                                swallowLeftUp = false;
-                                return new IntPtr(1);
-                            }
-                            break;
-
                         case Native.WM_MOUSEWHEEL:
                             if (state == State.Magnifying)
                             {
@@ -249,6 +229,44 @@ namespace BigMagnifier
                 }
             }
             return Native.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        // 按住右鍵（放大鏡顯示中）時按空白鍵 → 切換「固定」
+        IntPtr KeyHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                int vk = Marshal.ReadInt32(lParam);     // KBDLLHOOKSTRUCT.vkCode
+                if (vk == Native.VK_SPACE)
+                {
+                    bool isDown = msg == Native.WM_KEYDOWN || msg == Native.WM_SYSKEYDOWN;
+                    bool isUp = msg == Native.WM_KEYUP || msg == Native.WM_SYSKEYUP;
+                    if (isDown && state == State.Magnifying)
+                    {
+                        if (!spaceDown)                 // 按著不放的自動重複不算
+                        {
+                            spaceDown = true;
+                            pinRequested = !pinRequested;
+                            bool pin = pinRequested;
+                            lens.BeginInvoke(new Action(delegate
+                            {
+                                lens.SetPinned(pin);
+                                lens.ShowLabel(pin ? "固定" : "取消固定", 1200);
+                            }));
+                        }
+                        return new IntPtr(1);
+                    }
+                    if (isDown && spaceDown)
+                        return new IntPtr(1);
+                    if (isUp && spaceDown)
+                    {
+                        spaceDown = false;
+                        return new IntPtr(1);
+                    }
+                }
+            }
+            return Native.CallNextHookEx(keyHook, nCode, wParam, lParam);
         }
 
         void ReplayRightClick()
@@ -355,6 +373,7 @@ namespace BigMagnifier
         protected override void ExitThreadCore()
         {
             if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+            if (keyHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(keyHook); keyHook = IntPtr.Zero; }
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             lens.Close();
             base.ExitThreadCore();
@@ -543,8 +562,12 @@ namespace BigMagnifier
     static class Native
     {
         public const int WH_MOUSE_LL = 14;
-        public const int WM_LBUTTONDOWN = 0x0201;
-        public const int WM_LBUTTONUP = 0x0202;
+        public const int WH_KEYBOARD_LL = 13;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
+        public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
+        public const int VK_SPACE = 0x20;
         public const int WM_RBUTTONDOWN = 0x0204;
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSEWHEEL = 0x020A;
