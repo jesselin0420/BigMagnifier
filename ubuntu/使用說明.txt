@@ -11,8 +11,10 @@
 【給別人安裝：打包成 zip】
 ・執行： ./build.sh
   會檢查程式有沒有錯，然後產生 dist/bigmagnifier@jesselin0420.github.io.shell-extension.zip
+・只要把 zip 傳給對方就好（不用給 build.sh、install.sh）
 ・對方安裝： gnome-extensions install --force 檔名.zip
-  然後登出再登入，在「擴充功能」程式裡打開它
+  然後登出再登入，執行 gnome-extensions enable bigmagnifier@jesselin0420.github.io
+  （或在「擴充功能」程式裡打開它）
 
 【怎麼用】
 ・按住滑鼠右鍵不放  → 放大鏡出現，移動滑鼠就能看清楚下面的字

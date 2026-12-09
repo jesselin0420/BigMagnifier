@@ -7,9 +7,11 @@
 # GNOME 擴充功能是 JavaScript，不需要編譯；這個腳本會：
 #   1. 檢查設定檔（schema）格式
 #   2. 檢查程式有沒有語法錯誤
-#   3. 打包成 .zip，別人可以用
+#   3. 打包成 .zip。對方只需要這個 zip（不需要 build.sh / install.sh）：
 #        gnome-extensions install --force <zip 檔>
-#      安裝，或把 zip 拖進「擴充功能」程式
+#      登出再登入後執行
+#        gnome-extensions enable bigmagnifier@jesselin0420.github.io
+#      或在「擴充功能」程式裡打開它
 set -euo pipefail
 cd "$(dirname "$0")"
 
