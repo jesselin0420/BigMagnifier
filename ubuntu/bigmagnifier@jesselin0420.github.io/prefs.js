@@ -11,7 +11,7 @@ export default class BigMagnifierPrefs extends ExtensionPreferences {
         const page = new Adw.PreferencesPage();
         const group = new Adw.PreferencesGroup({
             title: '放大鏡設定',
-            description: '按住滑鼠右鍵不放 → 放大鏡出現；轉滾輪 → 調整倍率；放開 → 消失',
+            description: '按住右鍵 → 放大鏡出現；按住時轉滾輪 → 倍率；按住時按空白鍵 → 固定在原地',
         });
 
         const zoomRow = new Adw.SpinRow({
@@ -28,6 +28,13 @@ export default class BigMagnifierPrefs extends ExtensionPreferences {
         });
         settings.bind('lens-size', sizeRow, 'selected', Gio.SettingsBindFlags.DEFAULT);
         group.add(sizeRow);
+
+        const shapeRow = new Adw.ComboRow({
+            title: '形狀',
+            model: Gtk.StringList.new(['方形', '圓形']),
+        });
+        settings.bind('shape', shapeRow, 'selected', Gio.SettingsBindFlags.DEFAULT);
+        group.add(shapeRow);
 
         const holdRow = new Adw.SpinRow({
             title: '按住多久才出現（毫秒）',

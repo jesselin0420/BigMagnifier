@@ -53,6 +53,12 @@ namespace BigMagnifier
         public static readonly float[] WidthFractions = { 0.30f, 0.45f, 0.65f };
         public static readonly string[] SizeNames = { "小", "中", "大" };
 
+        // 形狀：0＝方形，1＝圓形（直徑 = 方形寬度 × 0.6）
+        public static int Shape = 0;
+        public static readonly string[] ShapeNames = { "方形", "圓形" };
+        public const int ShapeCircle = 1;
+        public const float CircleRatio = 0.6f;
+
         public static void Load()
         {
             try
@@ -64,11 +70,13 @@ namespace BigMagnifier
                     if (float.TryParse(Convert.ToString(k.GetValue("Zoom", "2.5")), NumberStyles.Float, CultureInfo.InvariantCulture, out z))
                         Zoom = z;
                     SizeIndex = Convert.ToInt32(k.GetValue("Size", 1));
+                    Shape = Convert.ToInt32(k.GetValue("Shape", 0));
                 }
             }
             catch { }
             Zoom = Math.Max(MinZoom, Math.Min(MaxZoom, Zoom));
             if (SizeIndex < 0 || SizeIndex >= WidthFractions.Length) SizeIndex = 1;
+            if (Shape < 0 || Shape >= ShapeNames.Length) Shape = 0;
         }
 
         public static void Save()
@@ -79,6 +87,7 @@ namespace BigMagnifier
                 {
                     k.SetValue("Zoom", Zoom.ToString(CultureInfo.InvariantCulture));
                     k.SetValue("Size", SizeIndex, RegistryValueKind.DWord);
+                    k.SetValue("Shape", Shape, RegistryValueKind.DWord);
                 }
             }
             catch { }
@@ -152,7 +161,7 @@ namespace BigMagnifier
 
             BuildTray();
             tray.ShowBalloonTip(5000, "放大鏡已啟動",
-                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時按空白鍵 → 固定（可以編輯）\n放開右鍵 → 消失（固定時要再長按右鍵）",
+                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時按空白鍵 → 固定在原地\n放開右鍵 → 消失（固定時要再長按右鍵）",
                 ToolTipIcon.Info);
         }
 
@@ -205,7 +214,7 @@ namespace BigMagnifier
                                 {
                                     // 固定：放大鏡留著、跟著滑鼠，滑鼠鍵盤都照常操作底下的程式
                                     state = State.Pinned;
-                                    lens.BeginInvoke(new Action(delegate { lens.ShowLabel("已固定｜長按右鍵關閉", 2500); }));
+                                    lens.BeginInvoke(new Action(delegate { lens.ShowLabel("已固定\n長按右鍵關閉", 2500); }));
                                 }
                                 else
                                 {
@@ -328,6 +337,36 @@ namespace BigMagnifier
             };
             menu.Items.Add(sizeMenu);
 
+            // 形狀
+            var shapeMenu = new ToolStripMenuItem("形狀");
+            shapeMenu.DropDown.Font = bigFont;
+            for (int i = 0; i < Settings.ShapeNames.Length; i++)
+            {
+                int idx = i;
+                var item = new ToolStripMenuItem(Settings.ShapeNames[i]);
+                item.Tag = idx;
+                item.Click += delegate { Settings.Shape = idx; Settings.Save(); };
+                shapeMenu.DropDownItems.Add(item);
+            }
+            shapeMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in shapeMenu.DropDownItems)
+                    it.Checked = (int)it.Tag == Settings.Shape;
+            };
+            menu.Items.Add(shapeMenu);
+
+            // 關閉固定的放大鏡
+            var closePinnedItem = new ToolStripMenuItem("關閉固定的放大鏡");
+            closePinnedItem.Click += delegate
+            {
+                if (state == State.Pinned)
+                {
+                    state = State.Idle;
+                    lens.HideLens();
+                }
+            };
+            menu.Items.Add(closePinnedItem);
+
             // 開機自動啟動
             var autoItem = new ToolStripMenuItem("開機時自動啟動");
             autoItem.Click += delegate { Settings.AutoStart = !Settings.AutoStart; };
@@ -338,7 +377,11 @@ namespace BigMagnifier
             exitItem.Click += delegate { ExitThread(); };
             menu.Items.Add(exitItem);
 
-            menu.Opening += delegate { autoItem.Checked = Settings.AutoStart; };
+            menu.Opening += delegate
+            {
+                autoItem.Checked = Settings.AutoStart;
+                closePinnedItem.Enabled = state == State.Pinned;
+            };
 
             tray = new NotifyIcon();
             tray.Icon = MakeIcon();
@@ -391,6 +434,10 @@ namespace BigMagnifier
         DateTime labelUntil = DateTime.MinValue;
         string labelText = "";
         bool pinned;
+        bool frozen;             // 固定：鏡片和放大區域都停在 frozenAt
+        Point frozenAt;
+        bool cursorVisibleInShot;
+        Size regionSize = Size.Empty;
         readonly Font labelFont = new Font("Microsoft JhengHei UI", 28f, FontStyle.Bold);
 
         public Lens()
@@ -442,6 +489,8 @@ namespace BigMagnifier
         {
             frameTimer.Stop();
             Hide();
+            pinned = false;
+            frozen = false;
             if (shot != null) { shot.Dispose(); shot = null; }
         }
 
@@ -453,10 +502,13 @@ namespace BigMagnifier
             if (Visible) UpdateFrame();
         }
 
-        // 綠色外框＝固定，橘色＝暫時
+        // 固定在目前滑鼠位置（綠色外框），或取消固定（橘色外框、跟著滑鼠）
         public void SetPinned(bool value)
         {
             pinned = value;
+            frozen = value;
+            if (value) frozenAt = Cursor.Position;
+            if (Visible) UpdateFrame();
             Invalidate();
         }
 
@@ -469,11 +521,14 @@ namespace BigMagnifier
 
         void UpdateFrame()
         {
-            Point p = Cursor.Position;
+            Point real = Cursor.Position;
+            Point p = frozen ? frozenAt : real;     // 固定時以固定點為中心
             Rectangle scr = Screen.FromPoint(p).Bounds;
 
+            bool circle = Settings.Shape == Settings.ShapeCircle;
             int w = (int)(scr.Width * Settings.WidthFractions[Settings.SizeIndex]);
             int h = (int)(w * 0.4f);
+            if (circle) { w = (int)(w * Settings.CircleRatio); h = w; }
             float z = Settings.Zoom;
 
             // 要截取的原始範圍（以滑鼠為中心）
@@ -506,7 +561,27 @@ namespace BigMagnifier
             }
             catch { /* 例如 UAC 安全桌面時無法截圖，略過這一格 */ }
 
-            cursorInShot = new Point(p.X - sx, p.Y - sy);
+            cursorInShot = new Point(real.X - sx, real.Y - sy);
+            cursorVisibleInShot = cursorInShot.X >= 0 && cursorInShot.Y >= 0 && cursorInShot.X < sw && cursorInShot.Y < sh;
+
+            // 圓形：用視窗區域把圓外切掉
+            Size want = circle ? new Size(w, h) : Size.Empty;
+            if (want != regionSize)
+            {
+                regionSize = want;
+                if (circle)
+                {
+                    using (var path = new GraphicsPath())
+                    {
+                        path.AddEllipse(0, 0, w, h);
+                        Region = new Region(path);
+                    }
+                }
+                else
+                {
+                    Region = null;
+                }
+            }
 
             Native.SetWindowPos(Handle, Native.HWND_TOPMOST, lx, ly, w, h,
                 Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
@@ -530,30 +605,43 @@ namespace BigMagnifier
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.DrawImage(shot, new Rectangle(0, 0, W, H), 0, 0, shot.Width, shot.Height, GraphicsUnit.Pixel, edgeFix);
 
-                // 畫一個小箭頭標出滑鼠位置
-                float sxScale = (float)W / shot.Width, syScale = (float)H / shot.Height;
-                float mx = cursorInShot.X * sxScale, my = cursorInShot.Y * syScale;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                PointF[] arrow =
+                // 畫一個小箭頭標出滑鼠位置（固定時滑鼠可能不在範圍內）
+                if (cursorVisibleInShot)
                 {
-                    new PointF(mx, my), new PointF(mx, my + 22), new PointF(mx + 6, my + 17),
-                    new PointF(mx + 10, my + 26), new PointF(mx + 14, my + 24), new PointF(mx + 10, my + 15),
-                    new PointF(mx + 17, my + 15)
-                };
-                g.FillPolygon(Brushes.White, arrow);
-                using (var outline = new Pen(Color.Black, 1.5f)) g.DrawPolygon(outline, arrow);
+                    float sxScale = (float)W / shot.Width, syScale = (float)H / shot.Height;
+                    float mx = cursorInShot.X * sxScale, my = cursorInShot.Y * syScale;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    PointF[] arrow =
+                    {
+                        new PointF(mx, my), new PointF(mx, my + 22), new PointF(mx + 6, my + 17),
+                        new PointF(mx + 10, my + 26), new PointF(mx + 14, my + 24), new PointF(mx + 10, my + 15),
+                        new PointF(mx + 17, my + 15)
+                    };
+                    g.FillPolygon(Brushes.White, arrow);
+                    using (var outline = new Pen(Color.Black, 1.5f)) g.DrawPolygon(outline, arrow);
+                }
             }
 
             using (var border = pinned ? new Pen(Color.FromArgb(0, 200, 83), 6f) : new Pen(Color.FromArgb(255, 140, 0), 5f))
-                g.DrawRectangle(border, 2, 2, W - 5, H - 5);
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (Settings.Shape == Settings.ShapeCircle)
+                    g.DrawEllipse(border, 3, 3, W - 7, H - 7);
+                else
+                    g.DrawRectangle(border, 2, 2, W - 5, H - 5);
+            }
 
             if (DateTime.Now < labelUntil)
             {
                 string text = labelText;
                 SizeF sz = g.MeasureString(text, labelFont);
-                var box = new RectangleF(14, 14, sz.Width + 20, sz.Height + 8);
+                float bw = sz.Width + 20, bh = sz.Height + 8;
+                var box = Settings.Shape == Settings.ShapeCircle
+                    ? new RectangleF((W - bw) / 2, H * 0.15f, bw, bh)   // 圓形：放在上方中間
+                    : new RectangleF(14, 14, bw, bh);
                 using (var bg = new SolidBrush(Color.FromArgb(220, 0, 0, 0))) g.FillRectangle(bg, box);
-                g.DrawString(text, labelFont, Brushes.Yellow, box.X + 10, box.Y + 4);
+                using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString(text, labelFont, Brushes.Yellow, box, fmt);
             }
         }
     }

@@ -9,6 +9,10 @@
       <default>1</default>
       <summary>放大鏡大小（0=小 1=中 2=大）</summary>
     </key>
+    <key name="shape" type="u">
+      <default>0</default>
+      <summary>形狀（0=方形 1=圓形）</summary>
+    </key>
     <key name="hold-ms" type="i">
       <default>250</default>
       <summary>按住右鍵多久（毫秒）才出現放大鏡</summary>
