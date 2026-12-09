@@ -20,7 +20,6 @@
 //    會送一個 Esc 把它關掉。
 
 import Clutter from 'gi://Clutter';
-import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
@@ -33,7 +32,6 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const POLL_MS = 16;
-const FOLLOW_TIMEOUT_MS = 3000;  // 追蹤程式多久沒消息就收起放大鏡
 const MIN_ZOOM = 1.5;
 const MAX_ZOOM = 8;
 const ZOOM_STEP = 0.5;
@@ -138,7 +136,7 @@ function drawArrow(area) {
 class MagnifierLens {
     constructor(settings) {
         this._settings = settings;
-        this._state = 'idle';           // idle | temp（按住右鍵中） | pinned（固定） | follow（跟著頭／眼睛）
+        this._state = 'idle';           // idle | temp（按住右鍵中） | pinned（固定）
         this._pinRequested = false;
         this._pinPoint = null;          // 固定的位置（固定時鏡片與放大區域都以這點為中心）
         this._pressStart = 0;
@@ -155,9 +153,6 @@ class MagnifierLens {
         this._drag = null;              // 正在拖拉移動放大鏡
         this._dragGrab = null;
         this._cursorVisId = 0;
-        this._following = false;        // 追蹤程式（webcam）正在控制放大鏡
-        this._followPt = null;          // 追蹤程式給的位置（螢幕座標）
-        this._followLast = 0;           // 最後一次收到位置的時間
 
         const seat = Clutter.get_default_backend().get_default_seat();
         this._vkbd = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
@@ -276,10 +271,6 @@ class MagnifierLens {
 
         if (this._drag)
             return;     // 正在拖拉移動放大鏡
-
-        // 追蹤程式 3 秒沒消息（當掉或被關掉）→ 收起放大鏡
-        if (this._following && now - this._followLast > FOLLOW_TIMEOUT_MS)
-            this.followStop();
 
         if (this._state === 'temp') {
             if (!down)
@@ -560,41 +551,6 @@ class MagnifierLens {
         }
     }
 
-    // ── 跟著頭／眼睛移動（webcam 追蹤程式透過 D-Bus 呼叫） ──
-    followStart() {
-        this._following = true;
-        this._followLast = GLib.get_monotonic_time() / 1000;
-        if (!this._followPt)
-            this._followPt = [global.stage.width / 2, global.stage.height / 2];
-        if (this._state === 'idle')
-            this._showFollow();
-    }
-
-    // nx, ny：0～1，螢幕上的相對位置
-    followTo(nx, ny) {
-        this._followPt = [clamp(nx, 0, 1) * global.stage.width, clamp(ny, 0, 1) * global.stage.height];
-        if (!this._following)
-            this.followStart();
-        this._followLast = GLib.get_monotonic_time() / 1000;
-        if (this._state === 'follow')
-            this._layout(this._followPt[0], this._followPt[1]);
-    }
-
-    followStop() {
-        this._following = false;
-        this._followPt = null;
-        if (this._state === 'follow')
-            this.hide();
-    }
-
-    _showFollow() {
-        this._state = 'follow';
-        this._layout(this._followPt[0], this._followPt[1]);
-        this._root.show();
-        this._raise();
-        this._setUnredirect(false);
-    }
-
     hide() {
         this._ungrabHoldKeys();
         this._endDrag();
@@ -607,9 +563,6 @@ class MagnifierLens {
         this._root.hide();
         this._label.hide();
         this._setUnredirect(true);
-        // 追蹤中：長按右鍵用完或關掉固定的放大鏡後，回到跟著頭／眼睛走
-        if (this._following && this._followPt)
-            this._showFollow();
     }
 
     _relayout() {
@@ -755,7 +708,6 @@ class MagnifierLens {
     }
 
     destroy() {
-        this._following = false;
         if (this._state !== 'idle')
             this.hide();
         this._ungrabHoldKeys();
@@ -1010,31 +962,7 @@ class MagnifierIndicator extends PanelMenu.Button {
     }
 });
 
-// 給 webcam 追蹤程式用的 D-Bus 介面（在 org.gnome.Shell 上，路徑 /io/github/jesselin0420/BigMagnifier）
-const DBUS_IFACE = `<node>
-  <interface name="io.github.jesselin0420.BigMagnifier">
-    <method name="FollowStart"/>
-    <method name="FollowTo">
-      <arg type="d" direction="in" name="x"/>
-      <arg type="d" direction="in" name="y"/>
-    </method>
-    <method name="FollowStop"/>
-  </interface>
-</node>`;
-
 export default class BigMagnifierExtension extends Extension {
-    FollowStart() {
-        this._lens?.followStart();
-    }
-
-    FollowTo(x, y) {
-        this._lens?.followTo(x, y);
-    }
-
-    FollowStop() {
-        this._lens?.followStop();
-    }
-
     enable() {
         this._settings = this.getSettings();
         this._lens = new MagnifierLens(this._settings);
@@ -1049,14 +977,9 @@ export default class BigMagnifierExtension extends Extension {
             this._settings.set_boolean('drag-request', false);
             this._indicator._startDragSoon();
         });
-
-        this._dbus = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE, this);
-        this._dbus.export(Gio.DBus.session, '/io/github/jesselin0420/BigMagnifier');
     }
 
     disable() {
-        this._dbus.unexport();
-        this._dbus = null;
         this._settings.disconnect(this._dragRequestId);
         this._dragger.stop();
         this._dragger = null;
