@@ -1,0 +1,582 @@
+// BigMagnifier — 按住滑鼠右鍵叫出放大鏡，放開就消失。
+// 短按右鍵：照常出現右鍵選單（不影響平常使用）。
+// 放大鏡出現時轉動滾輪：調整放大倍率。
+// 需求：Windows 10 (2004 以後) / Windows 11，內建 .NET Framework 4.x 即可，不用另外安裝。
+// 注意：只能用 C# 5 語法，因為要用 Windows 內建的 csc.exe 編譯。
+
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace BigMagnifier
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            bool isNew;
+            using (var mutex = new System.Threading.Mutex(true, "BigMagnifier_SingleInstance", out isNew))
+            {
+                if (!isNew)
+                {
+                    MessageBox.Show("放大鏡已經在執行中了！\n請看螢幕右下角的放大鏡圖示。", "放大鏡");
+                    return;
+                }
+                Native.EnableDpiAwareness();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MagnifierApp());
+            }
+        }
+    }
+
+    // ───────────────────────── 設定（存在登錄檔 HKCU\Software\BigMagnifier） ─────────────────────────
+    static class Settings
+    {
+        const string KeyPath = @"Software\BigMagnifier";
+        const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValueName = "BigMagnifier";
+
+        public const float MinZoom = 1.5f;
+        public const float MaxZoom = 8f;
+
+        public static float Zoom = 2.5f;
+        public static int SizeIndex = 1;
+
+        // 鏡片寬度 = 螢幕寬度 × 比例；高度 = 寬度 × 0.4
+        public static readonly float[] WidthFractions = { 0.30f, 0.45f, 0.65f };
+        public static readonly string[] SizeNames = { "小", "中", "大" };
+
+        public static void Load()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(KeyPath))
+                {
+                    if (k == null) return;
+                    float z;
+                    if (float.TryParse(Convert.ToString(k.GetValue("Zoom", "2.5")), NumberStyles.Float, CultureInfo.InvariantCulture, out z))
+                        Zoom = z;
+                    SizeIndex = Convert.ToInt32(k.GetValue("Size", 1));
+                }
+            }
+            catch { }
+            Zoom = Math.Max(MinZoom, Math.Min(MaxZoom, Zoom));
+            if (SizeIndex < 0 || SizeIndex >= WidthFractions.Length) SizeIndex = 1;
+        }
+
+        public static void Save()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.CreateSubKey(KeyPath))
+                {
+                    k.SetValue("Zoom", Zoom.ToString(CultureInfo.InvariantCulture));
+                    k.SetValue("Size", SizeIndex, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        public static bool AutoStart
+        {
+            get
+            {
+                try
+                {
+                    using (var k = Registry.CurrentUser.OpenSubKey(RunKeyPath))
+                        return k != null && k.GetValue(RunValueName) != null;
+                }
+                catch { return false; }
+            }
+            set
+            {
+                try
+                {
+                    using (var k = Registry.CurrentUser.CreateSubKey(RunKeyPath))
+                    {
+                        if (value) k.SetValue(RunValueName, "\"" + Application.ExecutablePath + "\"");
+                        else k.DeleteValue(RunValueName, false);
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
+    // ───────────────────────── 主程式：滑鼠攔截 + 系統匣圖示 ─────────────────────────
+    class MagnifierApp : ApplicationContext
+    {
+        const int HoldMs = 250;                         // 按住超過這個時間才算「叫出放大鏡」
+        static readonly IntPtr Magic = new IntPtr(0x4D41474E); // 標記我們自己補送的右鍵
+
+        enum State { Idle, Pending, Magnifying }
+        State state = State.Idle;
+
+        readonly Native.LowLevelMouseProc hookProc;     // 必須存成欄位，避免被 GC 回收
+        IntPtr hook;
+        readonly Lens lens;
+        readonly Timer holdTimer;
+        NotifyIcon tray;
+
+        public MagnifierApp()
+        {
+            Settings.Load();
+
+            lens = new Lens();
+            IntPtr forceHandle = lens.Handle;           // 先建立視窗 handle，之後才能 BeginInvoke
+
+            holdTimer = new Timer();
+            holdTimer.Interval = HoldMs;
+            holdTimer.Tick += OnHoldTimer;
+
+            hookProc = HookCallback;
+            hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, hookProc, Native.GetModuleHandle(null), 0);
+            if (hook == IntPtr.Zero)
+            {
+                MessageBox.Show("無法攔截滑鼠，放大鏡無法啟動。", "放大鏡", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+
+            BuildTray();
+            tray.ShowBalloonTip(5000, "放大鏡已啟動",
+                "按住滑鼠右鍵不放 → 放大鏡出現\n轉滾輪 → 調整倍率\n放開右鍵 → 放大鏡消失",
+                ToolTipIcon.Info);
+        }
+
+        void OnHoldTimer(object sender, EventArgs e)
+        {
+            holdTimer.Stop();
+            if (state == State.Pending)
+            {
+                state = State.Magnifying;
+                lens.ShowLens();
+            }
+        }
+
+        IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                var info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
+                bool ours = info.dwExtraInfo == Magic;
+                int msg = wParam.ToInt32();
+
+                if (!ours)
+                {
+                    switch (msg)
+                    {
+                        case Native.WM_RBUTTONDOWN:
+                            if (state == State.Idle)
+                            {
+                                state = State.Pending;
+                                holdTimer.Stop();
+                                holdTimer.Start();
+                            }
+                            return new IntPtr(1);       // 先吃掉，等知道是短按還是長按再說
+
+                        case Native.WM_RBUTTONUP:
+                            if (state == State.Pending)
+                            {
+                                // 短按：補送一次正常的右鍵，讓右鍵選單照常出現
+                                holdTimer.Stop();
+                                state = State.Idle;
+                                lens.BeginInvoke(new Action(ReplayRightClick));
+                                return new IntPtr(1);
+                            }
+                            if (state == State.Magnifying)
+                            {
+                                state = State.Idle;
+                                lens.BeginInvoke(new Action(lens.HideLens));
+                                return new IntPtr(1);
+                            }
+                            break;
+
+                        case Native.WM_MOUSEWHEEL:
+                            if (state == State.Magnifying)
+                            {
+                                short delta = (short)((info.mouseData >> 16) & 0xFFFF);
+                                float step = delta > 0 ? 0.5f : -0.5f;
+                                lens.BeginInvoke(new Action(delegate { lens.ChangeZoom(step); }));
+                                return new IntPtr(1);
+                            }
+                            break;
+                    }
+                }
+            }
+            return Native.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        void ReplayRightClick()
+        {
+            var inputs = new Native.INPUT[2];
+            inputs[0].type = Native.INPUT_MOUSE;
+            inputs[0].mi.dwFlags = Native.MOUSEEVENTF_RIGHTDOWN;
+            inputs[0].mi.dwExtraInfo = Magic;
+            inputs[1].type = Native.INPUT_MOUSE;
+            inputs[1].mi.dwFlags = Native.MOUSEEVENTF_RIGHTUP;
+            inputs[1].mi.dwExtraInfo = Magic;
+            Native.SendInput(2, inputs, Marshal.SizeOf(typeof(Native.INPUT)));
+        }
+
+        void BuildTray()
+        {
+            var bigFont = new Font("Microsoft JhengHei UI", 14f);
+            var menu = new ContextMenuStrip();
+            menu.Font = bigFont;
+
+            var help = new ToolStripMenuItem("用法：按住右鍵不放＝放大鏡");
+            help.Enabled = false;
+            menu.Items.Add(help);
+            menu.Items.Add(new ToolStripSeparator());
+
+            // 放大倍率
+            var zoomMenu = new ToolStripMenuItem("放大倍率");
+            zoomMenu.DropDown.Font = bigFont;
+            foreach (float z in new float[] { 1.5f, 2f, 2.5f, 3f, 4f, 5f, 6f })
+            {
+                float zz = z;
+                var item = new ToolStripMenuItem(zz.ToString("0.#", CultureInfo.InvariantCulture) + " 倍");
+                item.Tag = zz;
+                item.Click += delegate { Settings.Zoom = zz; Settings.Save(); };
+                zoomMenu.DropDownItems.Add(item);
+            }
+            zoomMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in zoomMenu.DropDownItems)
+                    it.Checked = Math.Abs((float)it.Tag - Settings.Zoom) < 0.01f;
+            };
+            menu.Items.Add(zoomMenu);
+
+            // 鏡片大小
+            var sizeMenu = new ToolStripMenuItem("放大鏡大小");
+            sizeMenu.DropDown.Font = bigFont;
+            for (int i = 0; i < Settings.SizeNames.Length; i++)
+            {
+                int idx = i;
+                var item = new ToolStripMenuItem(Settings.SizeNames[i]);
+                item.Tag = idx;
+                item.Click += delegate { Settings.SizeIndex = idx; Settings.Save(); };
+                sizeMenu.DropDownItems.Add(item);
+            }
+            sizeMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in sizeMenu.DropDownItems)
+                    it.Checked = (int)it.Tag == Settings.SizeIndex;
+            };
+            menu.Items.Add(sizeMenu);
+
+            // 開機自動啟動
+            var autoItem = new ToolStripMenuItem("開機時自動啟動");
+            autoItem.Click += delegate { Settings.AutoStart = !Settings.AutoStart; };
+            menu.Items.Add(autoItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+            var exitItem = new ToolStripMenuItem("結束放大鏡");
+            exitItem.Click += delegate { ExitThread(); };
+            menu.Items.Add(exitItem);
+
+            menu.Opening += delegate { autoItem.Checked = Settings.AutoStart; };
+
+            tray = new NotifyIcon();
+            tray.Icon = MakeIcon();
+            tray.Text = "放大鏡（按住右鍵使用）";
+            tray.ContextMenuStrip = menu;
+            tray.Visible = true;
+        }
+
+        static Icon MakeIcon()
+        {
+            using (var bmp = new Bitmap(32, 32))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (var handle = new Pen(Color.FromArgb(90, 60, 30), 6f))
+                    {
+                        handle.StartCap = LineCap.Round;
+                        handle.EndCap = LineCap.Round;
+                        g.DrawLine(handle, 20, 20, 29, 29);
+                    }
+                    using (var glass = new SolidBrush(Color.FromArgb(200, 220, 240, 255)))
+                        g.FillEllipse(glass, 2, 2, 22, 22);
+                    using (var rim = new Pen(Color.FromArgb(255, 140, 0), 3.5f))
+                        g.DrawEllipse(rim, 2, 2, 22, 22);
+                }
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+
+        protected override void ExitThreadCore()
+        {
+            if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
+            if (tray != null) { tray.Visible = false; tray.Dispose(); }
+            lens.Close();
+            base.ExitThreadCore();
+        }
+    }
+
+    // ───────────────────────── 放大鏡視窗 ─────────────────────────
+    class Lens : Form
+    {
+        Bitmap shot;
+        readonly Timer frameTimer;
+        readonly ImageAttributes edgeFix = new ImageAttributes();
+        bool excludedFromCapture;
+        Point cursorInShot;
+        DateTime zoomLabelUntil = DateTime.MinValue;
+        readonly Font labelFont = new Font("Microsoft JhengHei UI", 28f, FontStyle.Bold);
+
+        public Lens()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.Black;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            edgeFix.SetWrapMode(WrapMode.TileFlipXY);   // 避免放大後邊緣出現一條淡淡的線
+
+            frameTimer = new Timer();
+            frameTimer.Interval = 30;
+            frameTimer.Tick += delegate { UpdateFrame(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                // 穿透滑鼠、不搶焦點、不出現在工作列
+                cp.ExStyle |= Native.WS_EX_LAYERED | Native.WS_EX_TRANSPARENT | Native.WS_EX_TOOLWINDOW
+                            | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Native.SetLayeredWindowAttributes(Handle, 0, 255, Native.LWA_ALPHA);
+            // 讓放大鏡自己不會被截到（Windows 10 2004 以後支援），這樣鏡片可以直接蓋在滑鼠上
+            try { excludedFromCapture = Native.SetWindowDisplayAffinity(Handle, Native.WDA_EXCLUDEFROMCAPTURE); }
+            catch { excludedFromCapture = false; }
+        }
+
+        public void ShowLens()
+        {
+            UpdateFrame();
+            if (!Visible) Show();
+            frameTimer.Start();
+        }
+
+        public void HideLens()
+        {
+            frameTimer.Stop();
+            Hide();
+            if (shot != null) { shot.Dispose(); shot = null; }
+        }
+
+        public void ChangeZoom(float delta)
+        {
+            Settings.Zoom = Math.Max(Settings.MinZoom, Math.Min(Settings.MaxZoom, Settings.Zoom + delta));
+            Settings.Save();
+            zoomLabelUntil = DateTime.Now.AddMilliseconds(1200);
+            if (Visible) UpdateFrame();
+        }
+
+        void UpdateFrame()
+        {
+            Point p = Cursor.Position;
+            Rectangle scr = Screen.FromPoint(p).Bounds;
+
+            int w = (int)(scr.Width * Settings.WidthFractions[Settings.SizeIndex]);
+            int h = (int)(w * 0.4f);
+            float z = Settings.Zoom;
+
+            // 要截取的原始範圍（以滑鼠為中心）
+            int sw = Math.Max(1, (int)Math.Round(w / z));
+            int sh = Math.Max(1, (int)Math.Round(h / z));
+            int sx = Clamp(p.X - sw / 2, scr.Left, scr.Right - sw);
+            int sy = Clamp(p.Y - sh / 2, scr.Top, scr.Bottom - sh);
+
+            // 鏡片位置：能排除截圖就直接蓋在滑鼠上；不行就放在滑鼠上方（避免截到自己）
+            int lx = p.X - w / 2;
+            int ly;
+            if (excludedFromCapture) ly = p.Y - h / 2;
+            else
+            {
+                ly = p.Y - h - 40;
+                if (ly < scr.Top) ly = p.Y + 40;
+            }
+            lx = Clamp(lx, scr.Left, scr.Right - w);
+            ly = Clamp(ly, scr.Top, scr.Bottom - h);
+
+            if (shot == null || shot.Width != sw || shot.Height != sh)
+            {
+                if (shot != null) shot.Dispose();
+                shot = new Bitmap(sw, sh, PixelFormat.Format32bppRgb);
+            }
+            try
+            {
+                using (var g = Graphics.FromImage(shot))
+                    g.CopyFromScreen(sx, sy, 0, 0, new Size(sw, sh), CopyPixelOperation.SourceCopy);
+            }
+            catch { /* 例如 UAC 安全桌面時無法截圖，略過這一格 */ }
+
+            cursorInShot = new Point(p.X - sx, p.Y - sy);
+
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, lx, ly, w, h,
+                Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+            Invalidate();
+        }
+
+        static int Clamp(int v, int min, int max)
+        {
+            if (max < min) return min;
+            return v < min ? min : (v > max ? max : v);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            int W = ClientSize.Width, H = ClientSize.Height;
+
+            if (shot != null)
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(shot, new Rectangle(0, 0, W, H), 0, 0, shot.Width, shot.Height, GraphicsUnit.Pixel, edgeFix);
+
+                // 畫一個小箭頭標出滑鼠位置
+                float sxScale = (float)W / shot.Width, syScale = (float)H / shot.Height;
+                float mx = cursorInShot.X * sxScale, my = cursorInShot.Y * syScale;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                PointF[] arrow =
+                {
+                    new PointF(mx, my), new PointF(mx, my + 22), new PointF(mx + 6, my + 17),
+                    new PointF(mx + 10, my + 26), new PointF(mx + 14, my + 24), new PointF(mx + 10, my + 15),
+                    new PointF(mx + 17, my + 15)
+                };
+                g.FillPolygon(Brushes.White, arrow);
+                using (var outline = new Pen(Color.Black, 1.5f)) g.DrawPolygon(outline, arrow);
+            }
+
+            using (var border = new Pen(Color.FromArgb(255, 140, 0), 5f))
+                g.DrawRectangle(border, 2, 2, W - 5, H - 5);
+
+            if (DateTime.Now < zoomLabelUntil)
+            {
+                string text = Settings.Zoom.ToString("0.#", CultureInfo.InvariantCulture) + " 倍";
+                SizeF sz = g.MeasureString(text, labelFont);
+                var box = new RectangleF(14, 14, sz.Width + 20, sz.Height + 8);
+                using (var bg = new SolidBrush(Color.FromArgb(220, 0, 0, 0))) g.FillRectangle(bg, box);
+                g.DrawString(text, labelFont, Brushes.Yellow, box.X + 10, box.Y + 4);
+            }
+        }
+    }
+
+    // ───────────────────────── Win32 API ─────────────────────────
+    static class Native
+    {
+        public const int WH_MOUSE_LL = 14;
+        public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_RBUTTONUP = 0x0205;
+        public const int WM_MOUSEWHEEL = 0x020A;
+
+        public const uint INPUT_MOUSE = 0;
+        public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+
+        public const int WS_EX_TOPMOST = 0x00000008;
+        public const int WS_EX_TRANSPARENT = 0x00000020;
+        public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_LAYERED = 0x00080000;
+        public const int WS_EX_NOACTIVATE = 0x08000000;
+        public const uint LWA_ALPHA = 0x2;
+        public const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
+
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOACTIVATE = 0x0010;
+        public const uint SWP_SHOWWINDOW = 0x0040;
+
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int x; public int y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT
+        {
+            public uint type;
+            public MOUSEINPUT mi;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDPIAware();
+
+        public static void EnableDpiAwareness()
+        {
+            // 讓座標以實際像素計算，在 125%/150% 縮放的螢幕上放大位置才會準
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } // Per-Monitor V2
+            catch (EntryPointNotFoundException) { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+    }
+}
