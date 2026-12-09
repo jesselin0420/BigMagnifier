@@ -1,0 +1,9 @@
+{
+  "uuid": "bigmagnifier@jesselin0420.github.io",
+  "name": "BigMagnifier 放大鏡",
+  "description": "按住滑鼠右鍵不放叫出放大鏡，轉滾輪調整倍率，放開就消失。",
+  "shell-version": ["45", "46", "47", "48"],
+  "settings-schema": "org.gnome.shell.extensions.bigmagnifier",
+  "url": "https://github.com/jesselin0420/BigMagnifier",
+  "version": 1
+}
