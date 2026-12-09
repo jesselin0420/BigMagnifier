@@ -462,8 +462,10 @@ namespace BigMagnifier
                 Settings.CustomH = (float)r.Height / scr.Height;
                 Settings.Shape = Settings.ShapeCustom;
                 Settings.Save();
-                state = State.Pinned;
-                lens.ShowPinnedAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+                // 拖完只記住大小，不自動顯示固定的放大鏡（避免畫面卡住），之後長按右鍵就是這個大小
+                state = State.Idle;
+                tray.ShowBalloonTip(3000, "已設定自定義大小",
+                    "長按右鍵就會用這個大小放大", ToolTipIcon.Info);
             };
             form.Show();
         }
@@ -599,16 +601,6 @@ namespace BigMagnifier
             Settings.Save();
             ShowLabel(Settings.Zoom.ToString("0.#", CultureInfo.InvariantCulture) + " 倍", 1200);
             if (Visible) UpdateFrame();
-        }
-
-        public void ShowPinnedAt(Point center)
-        {
-            pinned = true;
-            frozen = true;
-            frozenAt = center;
-            hasLensPos = false;
-            ShowLens();
-            ShowLabel("已固定\n長按右鍵關閉", 2500);
         }
 
         // 固定在目前滑鼠位置（綠色外框），或取消固定（橘色外框、跟著滑鼠）
