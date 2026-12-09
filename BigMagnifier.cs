@@ -51,9 +51,8 @@ namespace BigMagnifier
 
         // 鏡片寬度 = 螢幕寬度 × 比例；高度 = 寬度 × 0.4
         public static readonly float[] WidthFractions = { 0.30f, 0.45f, 0.65f };
-        public static readonly string[] SizeNames = { "小", "中", "大", "自訂（拖拉）…" };
-        public const int SizeCustom = 3;
-        // 自訂大小：用滑鼠拖拉出來的寬高（佔螢幕寬高的比例）
+        public static readonly string[] SizeNames = { "小", "中", "大" };
+        // 自定義形狀：用滑鼠拖拉出來的寬高（佔螢幕寬高的比例）
         public static float CustomW = 0.3f;
         public static float CustomH = 0.2f;
 
@@ -66,10 +65,11 @@ namespace BigMagnifier
             Color.FromArgb(255, 217, 0), Color.White, Color.Black, null
         };
 
-        // 形狀：0＝方形，1＝圓形（直徑 = 方形寬度 × 0.6）
+        // 形狀：0＝方形，1＝圓形（直徑 = 方形寬度 × 0.6），2＝自定義（拖拉出來的方框）
         public static int Shape = 0;
-        public static readonly string[] ShapeNames = { "方形", "圓形" };
+        public static readonly string[] ShapeNames = { "方形", "圓形", "自定義（拖拉）…" };
         public const int ShapeCircle = 1;
+        public const int ShapeCustom = 2;
         public const float CircleRatio = 0.6f;
 
         public static void Load()
@@ -352,10 +352,7 @@ namespace BigMagnifier
                 int idx = i;
                 var item = new ToolStripMenuItem(Settings.SizeNames[i]);
                 item.Tag = idx;
-                if (idx == Settings.SizeCustom)
-                    item.Click += delegate { StartDragSize(); };
-                else
-                    item.Click += delegate { Settings.SizeIndex = idx; Settings.Save(); };
+                item.Click += delegate { Settings.SizeIndex = idx; Settings.Save(); };
                 sizeMenu.DropDownItems.Add(item);
             }
             sizeMenu.DropDownOpening += delegate
@@ -373,7 +370,10 @@ namespace BigMagnifier
                 int idx = i;
                 var item = new ToolStripMenuItem(Settings.ShapeNames[i]);
                 item.Tag = idx;
-                item.Click += delegate { Settings.Shape = idx; Settings.Save(); };
+                if (idx == Settings.ShapeCustom)
+                    item.Click += delegate { StartDragSize(); };
+                else
+                    item.Click += delegate { Settings.Shape = idx; Settings.Save(); };
                 shapeMenu.DropDownItems.Add(item);
             }
             shapeMenu.DropDownOpening += delegate
@@ -436,7 +436,7 @@ namespace BigMagnifier
             tray.Visible = true;
         }
 
-        // 用滑鼠拖拉設定放大鏡大小；拖完後放大鏡直接蓋在那塊區域上並固定
+        // 自定義形狀：用滑鼠拖拉出放大鏡的大小；拖完後放大鏡直接蓋在那塊區域上並固定
         void StartDragSize()
         {
             if (state == State.Pending || state == State.Magnifying) return;
@@ -448,7 +448,7 @@ namespace BigMagnifier
             {
                 Settings.CustomW = (float)r.Width / scr.Width;
                 Settings.CustomH = (float)r.Height / scr.Height;
-                Settings.SizeIndex = Settings.SizeCustom;
+                Settings.Shape = Settings.ShapeCustom;
                 Settings.Save();
                 state = State.Pinned;
                 lens.ShowPinnedAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
@@ -602,9 +602,9 @@ namespace BigMagnifier
 
             bool circle = Settings.Shape == Settings.ShapeCircle;
             int w, h;
-            if (Settings.SizeIndex == Settings.SizeCustom)
+            if (Settings.Shape == Settings.ShapeCustom)
             {
-                // 自訂：拖拉出來的大小；圓形時是同樣大小的橢圓
+                // 自定義：拖拉出來的大小
                 w = Math.Max(50, (int)(scr.Width * Settings.CustomW));
                 h = Math.Max(50, (int)(scr.Height * Settings.CustomH));
             }

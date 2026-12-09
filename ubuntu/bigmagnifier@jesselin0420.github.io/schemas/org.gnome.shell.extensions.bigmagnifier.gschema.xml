@@ -7,11 +7,11 @@
     </key>
     <key name="lens-size" type="u">
       <default>1</default>
-      <summary>放大鏡大小（0=小 1=中 2=大 3=自訂）</summary>
+      <summary>放大鏡大小（0=小 1=中 2=大；方形和圓形用）</summary>
     </key>
     <key name="shape" type="u">
       <default>0</default>
-      <summary>形狀（0=方形 1=圓形）</summary>
+      <summary>形狀（0=方形 1=圓形 2=自定義）</summary>
     </key>
     <key name="border-color" type="u">
       <default>0</default>
@@ -19,11 +19,11 @@
     </key>
     <key name="custom-w" type="d">
       <default>0.3</default>
-      <summary>自訂大小：寬度（佔螢幕寬度的比例）</summary>
+      <summary>自定義形狀：寬度（佔螢幕寬度的比例）</summary>
     </key>
     <key name="custom-h" type="d">
       <default>0.2</default>
-      <summary>自訂大小：高度（佔螢幕高度的比例）</summary>
+      <summary>自定義形狀：高度（佔螢幕高度的比例）</summary>
     </key>
     <key name="drag-request" type="b">
       <default>false</default>

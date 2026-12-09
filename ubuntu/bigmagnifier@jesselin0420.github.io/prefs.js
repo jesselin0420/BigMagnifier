@@ -24,26 +24,27 @@ export default class BigMagnifierPrefs extends ExtensionPreferences {
 
         const sizeRow = new Adw.ComboRow({
             title: '放大鏡大小',
-            model: Gtk.StringList.new(['小', '中', '大', '自訂']),
+            subtitle: '方形和圓形用；自定義形狀的大小由拖拉決定',
+            model: Gtk.StringList.new(['小', '中', '大']),
         });
         settings.bind('lens-size', sizeRow, 'selected', Gio.SettingsBindFlags.DEFAULT);
         group.add(sizeRow);
 
+        const shapeRow = new Adw.ComboRow({
+            title: '形狀',
+            model: Gtk.StringList.new(['方形', '圓形', '自定義']),
+        });
+        settings.bind('shape', shapeRow, 'selected', Gio.SettingsBindFlags.DEFAULT);
+        group.add(shapeRow);
+
         const dragRow = new Adw.ActionRow({
-            title: '用滑鼠拖拉設定大小',
+            title: '自定義形狀：用滑鼠拖拉',
             subtitle: '按下後螢幕會變暗，用左鍵拖拉出放大鏡的大小（Esc 取消）',
         });
         const dragButton = new Gtk.Button({label: '開始拖拉', valign: Gtk.Align.CENTER});
         dragButton.connect('clicked', () => settings.set_boolean('drag-request', true));
         dragRow.add_suffix(dragButton);
         group.add(dragRow);
-
-        const shapeRow = new Adw.ComboRow({
-            title: '形狀',
-            model: Gtk.StringList.new(['方形', '圓形']),
-        });
-        settings.bind('shape', shapeRow, 'selected', Gio.SettingsBindFlags.DEFAULT);
-        group.add(shapeRow);
 
         const colorRow = new Adw.ComboRow({
             title: '外框顏色',

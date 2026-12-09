@@ -5,7 +5,7 @@
 //  - 按住時轉滾輪          → 調整倍率
 //  - 按住時按空白鍵        → 固定：放大鏡停在原地，一直放大那一塊區域（外框變綠）
 //  - 固定時再長按右鍵      → 放大鏡又跟著滑鼠；放開就關閉（長按時再按空白鍵＝固定到新位置）
-//  - 頂端列的放大鏡圖示    → 倍率、大小（含「自訂：用滑鼠拖拉」）、形狀、外框顏色、關閉固定的放大鏡
+//  - 頂端列的放大鏡圖示    → 倍率、大小、形狀（方形／圓形／自定義：用滑鼠拖拉）、外框顏色、關閉固定的放大鏡
 //
 // 運作方式：
 //  - 每 16ms 讀一次滑鼠狀態（GNOME 不讓擴充功能事先攔截應用程式的滑鼠事件）。
@@ -29,11 +29,11 @@ const MIN_ZOOM = 1.5;
 const MAX_ZOOM = 8;
 const ZOOM_STEP = 0.5;
 const ZOOM_CHOICES = [1.5, 2, 2.5, 3, 4, 5, 6];
-const SIZE_NAMES = ['小', '中', '大', '自訂（拖拉）…'];
-const SIZE_CUSTOM = 3;
+const SIZE_NAMES = ['小', '中', '大'];
 const MIN_DRAG_PX = 40;
-const SHAPE_NAMES = ['方形', '圓形'];
+const SHAPE_NAMES = ['方形', '圓形', '自定義（拖拉）…'];
 const SHAPE_CIRCLE = 1;
+const SHAPE_CUSTOM = 2;     // 自定義：用滑鼠拖拉出來的方框大小
 const WIDTH_FRACTIONS = [0.30, 0.45, 0.65]; // 方形：寬度佔螢幕寬度的比例
 const HEIGHT_RATIO = 0.4;                   // 方形：高度 = 寬度 × 0.4
 const CIRCLE_RATIO = 0.6;                   // 圓形：直徑 = 方形寬度 × 0.6
@@ -320,10 +320,11 @@ class MagnifierLens {
     _layout(x, y) {
         const m = this._monitorAt(x, y);
         const sizeIdx = this._settings.get_uint('lens-size');
-        const circle = this._settings.get_uint('shape') === SHAPE_CIRCLE;
+        const shape = this._settings.get_uint('shape');
+        const circle = shape === SHAPE_CIRCLE;
         let w, h;
-        if (sizeIdx === SIZE_CUSTOM) {
-            // 自訂：用滑鼠拖拉出來的大小（存成螢幕寬高的比例）；圓形時是同樣大小的橢圓
+        if (shape === SHAPE_CUSTOM) {
+            // 自定義：用滑鼠拖拉出來的大小（存成螢幕寬高的比例）
             w = Math.round(m.width * clamp(this._settings.get_double('custom-w'), 0.02, 1));
             h = Math.round(m.height * clamp(this._settings.get_double('custom-h'), 0.02, 1));
         } else {
@@ -609,7 +610,7 @@ class DragSelector {
         const m = this._lens._monitorAt(cx, cy);
         this._settings.set_double('custom-w', Math.min(r.w / m.width, 1));
         this._settings.set_double('custom-h', Math.min(r.h / m.height, 1));
-        this._settings.set_uint('lens-size', SIZE_CUSTOM);
+        this._settings.set_uint('shape', SHAPE_CUSTOM);
         // 放大鏡直接蓋在拖拉出來的區域上
         this._lens.showPinnedAt(cx, cy);
     }
@@ -656,15 +657,15 @@ class MagnifierIndicator extends PanelMenu.Button {
             (a, b) => Math.abs(a - b) < 0.01);
         this._sizeSub = this._addChoices('放大鏡大小', SIZE_NAMES.map((n, i) => [n, i]),
             () => this._settings.get_uint('lens-size'),
-            v => {
-                if (v === SIZE_CUSTOM)
-                    this._startDragSoon();   // 等選單關掉再開始拖拉
-                else
-                    this._settings.set_uint('lens-size', v);
-            });
+            v => this._settings.set_uint('lens-size', v));
         this._shapeSub = this._addChoices('形狀', SHAPE_NAMES.map((n, i) => [n, i]),
             () => this._settings.get_uint('shape'),
-            v => this._settings.set_uint('shape', v));
+            v => {
+                if (v === SHAPE_CUSTOM)
+                    this._startDragSoon();   // 等選單關掉再開始拖拉
+                else
+                    this._settings.set_uint('shape', v);
+            });
         this._colorSub = this._addChoices('外框顏色', BORDER_COLORS.map(([n], i) => [n, i]),
             () => this._settings.get_uint('border-color'),
             v => this._settings.set_uint('border-color', v));
