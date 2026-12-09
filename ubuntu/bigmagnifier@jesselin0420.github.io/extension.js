@@ -5,7 +5,7 @@
 //  - 按住時轉滾輪          → 調整倍率
 //  - 按住時按空白鍵        → 固定：放大鏡停在原地，一直放大那一塊區域（外框變綠）
 //  - 固定時再長按右鍵      → 放大鏡又跟著滑鼠；放開就關閉（長按時再按空白鍵＝固定到新位置）
-//  - 頂端列的放大鏡圖示    → 倍率、大小、形狀（方形／圓形）、關閉固定的放大鏡
+//  - 頂端列的放大鏡圖示    → 倍率、大小（含「自訂：用滑鼠拖拉」）、形狀、外框顏色、關閉固定的放大鏡
 //
 // 運作方式：
 //  - 每 16ms 讀一次滑鼠狀態（GNOME 不讓擴充功能事先攔截應用程式的滑鼠事件）。
@@ -29,7 +29,9 @@ const MIN_ZOOM = 1.5;
 const MAX_ZOOM = 8;
 const ZOOM_STEP = 0.5;
 const ZOOM_CHOICES = [1.5, 2, 2.5, 3, 4, 5, 6];
-const SIZE_NAMES = ['小', '中', '大'];
+const SIZE_NAMES = ['小', '中', '大', '自訂（拖拉）…'];
+const SIZE_CUSTOM = 3;
+const MIN_DRAG_PX = 40;
 const SHAPE_NAMES = ['方形', '圓形'];
 const SHAPE_CIRCLE = 1;
 const WIDTH_FRACTIONS = [0.30, 0.45, 0.65]; // 方形：寬度佔螢幕寬度的比例
@@ -41,7 +43,16 @@ const RIGHT_BUTTON_MASKS = Clutter.ModifierType.BUTTON2_MASK | Clutter.ModifierT
 const KEY_ESC = 1;          // Linux evdev 鍵碼
 const ESC_SETTLE_MS = 80;   // 送出 Esc 後等選單關掉，再接管滑鼠
 
-const COLOR_TEMP = [1.0, 140 / 255, 0.0];      // 橘色＝跟著滑鼠
+// 外框顏色（null＝透明，沒有外框）；固定時一律用綠色，透明除外
+const BORDER_COLORS = [
+    ['橘色', [1.0, 140 / 255, 0.0]],
+    ['紅色', [0.9, 0.1, 0.1]],
+    ['藍色', [0.1, 0.45, 1.0]],
+    ['黃色', [1.0, 0.85, 0.0]],
+    ['白色', [1.0, 1.0, 1.0]],
+    ['黑色', [0.0, 0.0, 0.0]],
+    ['透明（無外框）', null],
+];
 const COLOR_PINNED = [0.0, 200 / 255, 83 / 255]; // 綠色＝固定
 const BORDER_PX = 6;
 
@@ -75,15 +86,18 @@ class CircleMaskEffect extends Shell.GLSLEffect {
             float d = length(p) * 2.0;
             float inside = 1.0 - smoothstep(1.0 - edge_aa, 1.0, d);
             float ring = smoothstep(1.0 - ring_width - edge_aa, 1.0 - ring_width, d);
+            ring *= step(0.0001, ring_width);   // 透明：完全不畫外框
             cogl_color_out = vec4(mix(cogl_color_out.rgb, ring_color, ring), 1.0) * inside;
         `;
         this.add_glsl_snippet(SNIPPET_HOOK, decl, code, false);
     }
 
-    setRing(color, diameter) {
-        this.set_uniform_float(this._colorLoc, 3, color);
-        this.set_uniform_float(this._widthLoc, 1, [2 * BORDER_PX / Math.max(diameter, 1)]);
-        this.set_uniform_float(this._aaLoc, 1, [3 / Math.max(diameter, 1)]);
+    // color 為 null 時不畫外框（透明）；寬高不同時是橢圓
+    setRing(color, w, h) {
+        const d = Math.max(Math.min(w, h), 1);
+        this.set_uniform_float(this._colorLoc, 3, color ?? [0, 0, 0]);
+        this.set_uniform_float(this._widthLoc, 1, [color ? 2 * BORDER_PX / d : 0]);
+        this.set_uniform_float(this._aaLoc, 1, [3 / d]);
         this.queue_repaint();
     }
 });
@@ -165,6 +179,24 @@ class MagnifierLens {
 
     get isPinned() {
         return this._state === 'pinned';
+    }
+
+    get isHolding() {
+        return this._state === 'temp';
+    }
+
+    // 直接在 (x, y) 顯示固定的放大鏡（拖拉設定大小之後用）
+    showPinnedAt(x, y) {
+        if (this._state === 'temp')
+            return;
+        this._state = 'pinned';
+        this._pinRequested = true;
+        this._pinPoint = [x, y];
+        this._layout(x, y);
+        global.stage.set_child_above_sibling(this._root, null);
+        this._root.show();
+        this._setUnredirect(false);
+        this._showLabel('已固定\n長按右鍵關閉', 2500);
     }
 
     _tick() {
@@ -287,14 +319,21 @@ class MagnifierLens {
     // 鏡片和放大區域都以 (x, y) 為中心
     _layout(x, y) {
         const m = this._monitorAt(x, y);
-        const frac = WIDTH_FRACTIONS[this._sizeIndex()];
+        const sizeIdx = this._settings.get_uint('lens-size');
         const circle = this._settings.get_uint('shape') === SHAPE_CIRCLE;
         let w, h;
-        if (circle) {
-            w = h = Math.round(m.width * frac * CIRCLE_RATIO);
+        if (sizeIdx === SIZE_CUSTOM) {
+            // 自訂：用滑鼠拖拉出來的大小（存成螢幕寬高的比例）；圓形時是同樣大小的橢圓
+            w = Math.round(m.width * clamp(this._settings.get_double('custom-w'), 0.02, 1));
+            h = Math.round(m.height * clamp(this._settings.get_double('custom-h'), 0.02, 1));
         } else {
-            w = Math.round(m.width * frac);
-            h = Math.round(w * HEIGHT_RATIO);
+            const frac = WIDTH_FRACTIONS[sizeIdx < WIDTH_FRACTIONS.length ? sizeIdx : 1];
+            if (circle) {
+                w = h = Math.round(m.width * frac * CIRCLE_RATIO);
+            } else {
+                w = Math.round(m.width * frac);
+                h = Math.round(w * HEIGHT_RATIO);
+            }
         }
         const z = this._zoom;
 
@@ -322,18 +361,25 @@ class MagnifierLens {
     }
 
     _applyShape(circle) {
-        const color = this._pinRequested || this._state === 'pinned' ? COLOR_PINNED : COLOR_TEMP;
+        const ci = this._settings.get_uint('border-color');
+        const chosen = (BORDER_COLORS[ci] ?? BORDER_COLORS[0])[1];
+        const pinned = this._pinRequested || this._state === 'pinned';
+        const color = chosen && pinned ? COLOR_PINNED : chosen;
         const hasEffect = this._root.get_effects().includes(this._circle);
         if (circle) {
             if (!hasEffect)
                 this._root.add_effect(this._circle);
-            this._circle.setRing(color, this._lensW);
+            this._circle.setRing(color, this._lensW, this._lensH);
             this._frame.hide();
         } else {
             if (hasEffect)
                 this._root.remove_effect(this._circle);
-            this._frame.style = `border: ${BORDER_PX}px solid ${cssColor(color)}; border-radius: 4px;`;
-            this._frame.show();
+            if (color) {
+                this._frame.style = `border: ${BORDER_PX}px solid ${cssColor(color)}; border-radius: 4px;`;
+                this._frame.show();
+            } else {
+                this._frame.hide();
+            }
         }
         this._placeLabel();
     }
@@ -344,11 +390,6 @@ class MagnifierLens {
             this._label.set_position(Math.round((this._lensW - natW) / 2), Math.round(this._lensH * 0.15));
         else
             this._label.set_position(16, 16);
-    }
-
-    _sizeIndex() {
-        const i = this._settings.get_uint('lens-size');
-        return i < WIDTH_FRACTIONS.length ? i : 1;
     }
 
     _monitorAt(x, y) {
@@ -473,14 +514,131 @@ class MagnifierLens {
     }
 }
 
+// ── 用滑鼠拖拉設定放大鏡大小 ──
+class DragSelector {
+    constructor(settings, lens) {
+        this._settings = settings;
+        this._lens = lens;
+        this._overlay = null;
+        this._grab = null;
+        this._start = null;
+    }
+
+    get active() {
+        return this._overlay !== null;
+    }
+
+    start() {
+        if (this._overlay || this._lens.isHolding)
+            return;
+        this._lens.hide();
+
+        this._overlay = new St.Widget({
+            reactive: true,
+            x: 0,
+            y: 0,
+            width: global.stage.width,
+            height: global.stage.height,
+            style: 'background-color: rgba(0,0,0,0.35);',
+        });
+        this._rect = new St.Widget({
+            visible: false,
+            style: 'border: 3px solid white; background-color: rgba(255,255,255,0.15);',
+        });
+        this._overlay.add_child(this._rect);
+
+        const [px, py] = global.get_pointer();
+        const m = this._lens._monitorAt(px, py);
+        const hint = new St.Label({
+            text: '用滑鼠左鍵拖拉出放大鏡的大小\n（按 Esc 取消）',
+            style: 'font-size: 32px; font-weight: bold; color: white; text-align: center;' +
+                   'background-color: rgba(0,0,0,0.8); padding: 16px 28px; border-radius: 12px;',
+        });
+        this._overlay.add_child(hint);
+        const [, hw] = hint.get_preferred_width(-1);
+        hint.set_position(Math.round(m.x + (m.width - hw) / 2), m.y + Math.round(m.height * 0.12));
+
+        global.stage.add_child(this._overlay);
+        this._overlay.connect('captured-event', (_a, event) => this._onEvent(event));
+        try {
+            this._grab = Main.pushModal(this._overlay, {actionMode: Shell.ActionMode.POPUP});
+        } catch (e) {
+            this._grab = null;
+        }
+        try {
+            global.display.set_cursor(Meta.Cursor.CROSSHAIR);
+        } catch (e) {}
+    }
+
+    _onEvent(event) {
+        const type = event.type();
+        if (type === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
+            this.stop();
+        } else if (type === Clutter.EventType.BUTTON_PRESS && event.get_button() === Clutter.BUTTON_PRIMARY) {
+            this._start = event.get_coords();
+            this._update(this._start);
+            this._rect.show();
+        } else if (type === Clutter.EventType.MOTION && this._start) {
+            this._update(event.get_coords());
+        } else if (type === Clutter.EventType.BUTTON_RELEASE && this._start &&
+                   event.get_button() === Clutter.BUTTON_PRIMARY) {
+            const r = this._update(event.get_coords());
+            this.stop();
+            if (r.w >= MIN_DRAG_PX && r.h >= MIN_DRAG_PX)
+                this._apply(r);
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    _update([x2, y2]) {
+        const [x1, y1] = this._start;
+        const r = {
+            x: Math.round(Math.min(x1, x2)),
+            y: Math.round(Math.min(y1, y2)),
+            w: Math.round(Math.abs(x2 - x1)),
+            h: Math.round(Math.abs(y2 - y1)),
+        };
+        this._rect.set_position(r.x, r.y);
+        this._rect.set_size(Math.max(r.w, 1), Math.max(r.h, 1));
+        return r;
+    }
+
+    _apply(r) {
+        const cx = r.x + r.w / 2;
+        const cy = r.y + r.h / 2;
+        const m = this._lens._monitorAt(cx, cy);
+        this._settings.set_double('custom-w', Math.min(r.w / m.width, 1));
+        this._settings.set_double('custom-h', Math.min(r.h / m.height, 1));
+        this._settings.set_uint('lens-size', SIZE_CUSTOM);
+        // 放大鏡直接蓋在拖拉出來的區域上
+        this._lens.showPinnedAt(cx, cy);
+    }
+
+    stop() {
+        if (!this._overlay)
+            return;
+        if (this._grab) {
+            Main.popModal(this._grab);
+            this._grab = null;
+        }
+        try {
+            global.display.set_cursor(Meta.Cursor.DEFAULT);
+        } catch (e) {}
+        this._overlay.destroy();
+        this._overlay = null;
+        this._start = null;
+    }
+}
+
 // ── 頂端列的放大鏡圖示選單 ──
 const MagnifierIndicator = GObject.registerClass(
 class MagnifierIndicator extends PanelMenu.Button {
-    _init(extension, settings, lens) {
+    _init(extension, settings, lens, dragger) {
         super._init(0.0, 'BigMagnifier');
         this._extension = extension;
         this._settings = settings;
         this._lens = lens;
+        this._dragger = dragger;
 
         this.add_child(new St.Icon({
             icon_name: 'zoom-in-symbolic',
@@ -498,10 +656,18 @@ class MagnifierIndicator extends PanelMenu.Button {
             (a, b) => Math.abs(a - b) < 0.01);
         this._sizeSub = this._addChoices('放大鏡大小', SIZE_NAMES.map((n, i) => [n, i]),
             () => this._settings.get_uint('lens-size'),
-            v => this._settings.set_uint('lens-size', v));
+            v => {
+                if (v === SIZE_CUSTOM)
+                    this._startDragSoon();   // 等選單關掉再開始拖拉
+                else
+                    this._settings.set_uint('lens-size', v);
+            });
         this._shapeSub = this._addChoices('形狀', SHAPE_NAMES.map((n, i) => [n, i]),
             () => this._settings.get_uint('shape'),
             v => this._settings.set_uint('shape', v));
+        this._colorSub = this._addChoices('外框顏色', BORDER_COLORS.map(([n], i) => [n, i]),
+            () => this._settings.get_uint('border-color'),
+            v => this._settings.set_uint('border-color', v));
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -535,7 +701,7 @@ class MagnifierIndicator extends PanelMenu.Button {
     }
 
     _refresh() {
-        for (const sub of [this._zoomSub, this._sizeSub, this._shapeSub]) {
+        for (const sub of [this._zoomSub, this._sizeSub, this._shapeSub, this._colorSub]) {
             const current = sub._getter();
             let currentLabel = '';
             for (const [item, label, value] of sub._choices) {
@@ -544,9 +710,28 @@ class MagnifierIndicator extends PanelMenu.Button {
                 if (on)
                     currentLabel = label;
             }
+            currentLabel = currentLabel.replace('（拖拉）…', '');
             sub.label.text = currentLabel ? `${sub._title}：${currentLabel}` : sub._title;
         }
         this._closeItem.setSensitive(this._lens.isPinned);
+    }
+
+    _startDragSoon() {
+        if (this._dragTimeoutId)
+            GLib.source_remove(this._dragTimeoutId);
+        this._dragTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            this._dragTimeoutId = 0;
+            this._dragger.start();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    destroy() {
+        if (this._dragTimeoutId) {
+            GLib.source_remove(this._dragTimeoutId);
+            this._dragTimeoutId = 0;
+        }
+        super.destroy();
     }
 });
 
@@ -554,11 +739,23 @@ export default class BigMagnifierExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._lens = new MagnifierLens(this._settings);
-        this._indicator = new MagnifierIndicator(this, this._settings, this._lens);
+        this._dragger = new DragSelector(this._settings, this._lens);
+        this._indicator = new MagnifierIndicator(this, this._settings, this._lens, this._dragger);
         Main.panel.addToStatusArea(this.uuid, this._indicator);
+
+        // 設定視窗按下「用滑鼠拖拉設定大小」
+        this._dragRequestId = this._settings.connect('changed::drag-request', () => {
+            if (!this._settings.get_boolean('drag-request'))
+                return;
+            this._settings.set_boolean('drag-request', false);
+            this._indicator._startDragSoon();
+        });
     }
 
     disable() {
+        this._settings.disconnect(this._dragRequestId);
+        this._dragger.stop();
+        this._dragger = null;
         this._indicator.destroy();
         this._indicator = null;
         this._lens.destroy();

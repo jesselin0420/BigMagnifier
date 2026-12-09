@@ -51,7 +51,20 @@ namespace BigMagnifier
 
         // 鏡片寬度 = 螢幕寬度 × 比例；高度 = 寬度 × 0.4
         public static readonly float[] WidthFractions = { 0.30f, 0.45f, 0.65f };
-        public static readonly string[] SizeNames = { "小", "中", "大" };
+        public static readonly string[] SizeNames = { "小", "中", "大", "自訂（拖拉）…" };
+        public const int SizeCustom = 3;
+        // 自訂大小：用滑鼠拖拉出來的寬高（佔螢幕寬高的比例）
+        public static float CustomW = 0.3f;
+        public static float CustomH = 0.2f;
+
+        // 外框顏色（null＝透明，沒有外框）；固定時一律用綠色，透明除外
+        public static int BorderColor = 0;
+        public static readonly string[] BorderColorNames = { "橘色", "紅色", "藍色", "黃色", "白色", "黑色", "透明（無外框）" };
+        public static readonly Color?[] BorderColors =
+        {
+            Color.FromArgb(255, 140, 0), Color.FromArgb(230, 25, 25), Color.FromArgb(25, 115, 255),
+            Color.FromArgb(255, 217, 0), Color.White, Color.Black, null
+        };
 
         // 形狀：0＝方形，1＝圓形（直徑 = 方形寬度 × 0.6）
         public static int Shape = 0;
@@ -71,11 +84,20 @@ namespace BigMagnifier
                         Zoom = z;
                     SizeIndex = Convert.ToInt32(k.GetValue("Size", 1));
                     Shape = Convert.ToInt32(k.GetValue("Shape", 0));
+                    BorderColor = Convert.ToInt32(k.GetValue("BorderColor", 0));
+                    float f;
+                    if (float.TryParse(Convert.ToString(k.GetValue("CustomW", "0.3")), NumberStyles.Float, CultureInfo.InvariantCulture, out f))
+                        CustomW = f;
+                    if (float.TryParse(Convert.ToString(k.GetValue("CustomH", "0.2")), NumberStyles.Float, CultureInfo.InvariantCulture, out f))
+                        CustomH = f;
                 }
             }
             catch { }
             Zoom = Math.Max(MinZoom, Math.Min(MaxZoom, Zoom));
-            if (SizeIndex < 0 || SizeIndex >= WidthFractions.Length) SizeIndex = 1;
+            if (SizeIndex < 0 || SizeIndex >= SizeNames.Length) SizeIndex = 1;
+            if (BorderColor < 0 || BorderColor >= BorderColors.Length) BorderColor = 0;
+            CustomW = Math.Max(0.02f, Math.Min(1f, CustomW));
+            CustomH = Math.Max(0.02f, Math.Min(1f, CustomH));
             if (Shape < 0 || Shape >= ShapeNames.Length) Shape = 0;
         }
 
@@ -88,6 +110,9 @@ namespace BigMagnifier
                     k.SetValue("Zoom", Zoom.ToString(CultureInfo.InvariantCulture));
                     k.SetValue("Size", SizeIndex, RegistryValueKind.DWord);
                     k.SetValue("Shape", Shape, RegistryValueKind.DWord);
+                    k.SetValue("BorderColor", BorderColor, RegistryValueKind.DWord);
+                    k.SetValue("CustomW", CustomW.ToString(CultureInfo.InvariantCulture));
+                    k.SetValue("CustomH", CustomH.ToString(CultureInfo.InvariantCulture));
                 }
             }
             catch { }
@@ -327,7 +352,10 @@ namespace BigMagnifier
                 int idx = i;
                 var item = new ToolStripMenuItem(Settings.SizeNames[i]);
                 item.Tag = idx;
-                item.Click += delegate { Settings.SizeIndex = idx; Settings.Save(); };
+                if (idx == Settings.SizeCustom)
+                    item.Click += delegate { StartDragSize(); };
+                else
+                    item.Click += delegate { Settings.SizeIndex = idx; Settings.Save(); };
                 sizeMenu.DropDownItems.Add(item);
             }
             sizeMenu.DropDownOpening += delegate
@@ -354,6 +382,24 @@ namespace BigMagnifier
                     it.Checked = (int)it.Tag == Settings.Shape;
             };
             menu.Items.Add(shapeMenu);
+
+            // 外框顏色
+            var colorMenu = new ToolStripMenuItem("外框顏色");
+            colorMenu.DropDown.Font = bigFont;
+            for (int i = 0; i < Settings.BorderColorNames.Length; i++)
+            {
+                int idx = i;
+                var item = new ToolStripMenuItem(Settings.BorderColorNames[i]);
+                item.Tag = idx;
+                item.Click += delegate { Settings.BorderColor = idx; Settings.Save(); };
+                colorMenu.DropDownItems.Add(item);
+            }
+            colorMenu.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in colorMenu.DropDownItems)
+                    it.Checked = (int)it.Tag == Settings.BorderColor;
+            };
+            menu.Items.Add(colorMenu);
 
             // 關閉固定的放大鏡
             var closePinnedItem = new ToolStripMenuItem("關閉固定的放大鏡");
@@ -388,6 +434,26 @@ namespace BigMagnifier
             tray.Text = "放大鏡（按住右鍵使用）";
             tray.ContextMenuStrip = menu;
             tray.Visible = true;
+        }
+
+        // 用滑鼠拖拉設定放大鏡大小；拖完後放大鏡直接蓋在那塊區域上並固定
+        void StartDragSize()
+        {
+            if (state == State.Pending || state == State.Magnifying) return;
+            state = State.Idle;
+            lens.HideLens();
+
+            var form = new DragForm();
+            form.Completed += delegate(Rectangle r, Rectangle scr)
+            {
+                Settings.CustomW = (float)r.Width / scr.Width;
+                Settings.CustomH = (float)r.Height / scr.Height;
+                Settings.SizeIndex = Settings.SizeCustom;
+                Settings.Save();
+                state = State.Pinned;
+                lens.ShowPinnedAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+            };
+            form.Show();
         }
 
         static Icon MakeIcon()
@@ -502,6 +568,15 @@ namespace BigMagnifier
             if (Visible) UpdateFrame();
         }
 
+        public void ShowPinnedAt(Point center)
+        {
+            pinned = true;
+            frozen = true;
+            frozenAt = center;
+            ShowLens();
+            ShowLabel("已固定\n長按右鍵關閉", 2500);
+        }
+
         // 固定在目前滑鼠位置（綠色外框），或取消固定（橘色外框、跟著滑鼠）
         public void SetPinned(bool value)
         {
@@ -526,9 +601,19 @@ namespace BigMagnifier
             Rectangle scr = Screen.FromPoint(p).Bounds;
 
             bool circle = Settings.Shape == Settings.ShapeCircle;
-            int w = (int)(scr.Width * Settings.WidthFractions[Settings.SizeIndex]);
-            int h = (int)(w * 0.4f);
-            if (circle) { w = (int)(w * Settings.CircleRatio); h = w; }
+            int w, h;
+            if (Settings.SizeIndex == Settings.SizeCustom)
+            {
+                // 自訂：拖拉出來的大小；圓形時是同樣大小的橢圓
+                w = Math.Max(50, (int)(scr.Width * Settings.CustomW));
+                h = Math.Max(50, (int)(scr.Height * Settings.CustomH));
+            }
+            else
+            {
+                w = (int)(scr.Width * Settings.WidthFractions[Settings.SizeIndex]);
+                h = (int)(w * 0.4f);
+                if (circle) { w = (int)(w * Settings.CircleRatio); h = w; }
+            }
             float z = Settings.Zoom;
 
             // 要截取的原始範圍（以滑鼠為中心）
@@ -622,7 +707,9 @@ namespace BigMagnifier
                 }
             }
 
-            using (var border = pinned ? new Pen(Color.FromArgb(0, 200, 83), 6f) : new Pen(Color.FromArgb(255, 140, 0), 5f))
+            Color? chosen = Settings.BorderColors[Settings.BorderColor];
+            if (chosen.HasValue)
+            using (var border = pinned ? new Pen(Color.FromArgb(0, 200, 83), 6f) : new Pen(chosen.Value, 5f))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 if (Settings.Shape == Settings.ShapeCircle)
@@ -642,6 +729,95 @@ namespace BigMagnifier
                 using (var bg = new SolidBrush(Color.FromArgb(220, 0, 0, 0))) g.FillRectangle(bg, box);
                 using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     g.DrawString(text, labelFont, Brushes.Yellow, box, fmt);
+            }
+        }
+    }
+
+    // ───────────────────────── 拖拉設定大小的畫面 ─────────────────────────
+    class DragForm : Form
+    {
+        public delegate void CompletedHandler(Rectangle selection, Rectangle screen);
+        public event CompletedHandler Completed;
+
+        readonly Rectangle scr;
+        readonly Font hintFont = new Font("Microsoft JhengHei UI", 28f, FontStyle.Bold);
+        bool dragging;
+        Point start;
+        Rectangle sel = Rectangle.Empty;
+
+        public DragForm()
+        {
+            scr = Screen.FromPoint(Cursor.Position).Bounds;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = scr;
+            TopMost = true;
+            ShowInTaskbar = false;
+            BackColor = Color.Black;
+            Opacity = 0.6;
+            Cursor = Cursors.Cross;
+            KeyPreview = true;
+            DoubleBuffered = true;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Activate();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) Close();
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                dragging = true;
+                start = e.Location;
+                sel = new Rectangle(start, Size.Empty);
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (dragging)
+            {
+                sel = Normalize(start, e.Location);
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (!dragging || e.Button != MouseButtons.Left) return;
+            dragging = false;
+            sel = Normalize(start, e.Location);
+            var r = new Rectangle(sel.X + scr.X, sel.Y + scr.Y, sel.Width, sel.Height);
+            Close();
+            if (r.Width >= 40 && r.Height >= 40 && Completed != null)
+                Completed(r, scr);
+        }
+
+        static Rectangle Normalize(Point a, Point b)
+        {
+            return Rectangle.FromLTRB(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(a.X, b.X), Math.Max(a.Y, b.Y));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            using (var fmt = new StringFormat { Alignment = StringAlignment.Center })
+                g.DrawString("用滑鼠左鍵拖拉出放大鏡的大小\n（按 Esc 取消）", hintFont, Brushes.White,
+                    new RectangleF(0, scr.Height * 0.12f, scr.Width, scr.Height), fmt);
+            if (sel.Width > 0 && sel.Height > 0)
+            {
+                using (var fill = new SolidBrush(Color.FromArgb(90, 90, 90))) g.FillRectangle(fill, sel);
+                using (var pen = new Pen(Color.White, 3f)) g.DrawRectangle(pen, sel);
             }
         }
     }
