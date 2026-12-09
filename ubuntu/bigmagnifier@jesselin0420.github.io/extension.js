@@ -21,6 +21,7 @@ const MAX_ZOOM = 8;
 const ZOOM_STEP = 0.5;
 const WIDTH_FRACTIONS = [0.30, 0.45, 0.65]; // 小／中／大：鏡片寬度佔螢幕寬度的比例
 const HEIGHT_RATIO = 0.4;
+const RIGHT_BUTTON_MASKS = Clutter.ModifierType.BUTTON2_MASK | Clutter.ModifierType.BUTTON3_MASK;
 
 function clamp(v, min, max) {
     if (max < min)
@@ -80,7 +81,9 @@ class MagnifierLens {
 
     _tick() {
         const [x, y, mods] = global.get_pointer();
-        const down = (mods & Clutter.ModifierType.BUTTON3_MASK) !== 0;
+        // GNOME 46 (Wayland) 把右鍵回報成 BUTTON2_MASK、中鍵回報成 BUTTON3_MASK，
+        // 其他版本可能相反，所以兩個都接受（按住中鍵也會出現放大鏡）。
+        const down = (mods & RIGHT_BUTTON_MASKS) !== 0;
         const now = GLib.get_monotonic_time() / 1000;
 
         if (this._active) {
@@ -181,7 +184,9 @@ class MagnifierLens {
         if (!this._active)
             return Clutter.EVENT_PROPAGATE;
 
-        if (event.type() === Clutter.EventType.SCROLL) {
+        // 滾輪每格會同時送出「平滑」和「模擬的單格」兩個事件，只算一個
+        const emulated = (event.get_flags() & Clutter.EventFlags.FLAG_POINTER_EMULATED) !== 0;
+        if (event.type() === Clutter.EventType.SCROLL && !emulated) {
             const dir = event.get_scroll_direction();
             if (dir === Clutter.ScrollDirection.UP) {
                 this._changeZoom(ZOOM_STEP);
