@@ -29,6 +29,9 @@ namespace BigMagnifier
                     return;
                 }
                 Native.EnableDpiAwareness();
+                CursorHider.Restore();      // 萬一上次當掉時游標還是隱藏的
+                AppDomain.CurrentDomain.ProcessExit += delegate { CursorHider.Restore(); };
+                AppDomain.CurrentDomain.UnhandledException += delegate { CursorHider.Restore(); };
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MagnifierApp());
@@ -186,7 +189,7 @@ namespace BigMagnifier
 
             BuildTray();
             tray.ShowBalloonTip(5000, "放大鏡已啟動",
-                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時按空白鍵 → 固定在原地\n放開右鍵 → 消失（固定時要再長按右鍵）",
+                "按住右鍵不放 → 放大鏡出現\n按住時轉滾輪 → 調整倍率\n按住時按空白鍵 → 固定在原地（可拖拉上方把手移動）\n放開右鍵 → 消失（固定時要再長按右鍵）",
                 ToolTipIcon.Info);
         }
 
@@ -197,6 +200,7 @@ namespace BigMagnifier
             {
                 state = State.Magnifying;
                 pinRequested = false;
+                lens.ExitMapping();         // 從放大鏡裡長按：回到畫面上箭頭的位置
                 lens.SetPinned(false);
                 lens.ShowLens();
             }
@@ -248,6 +252,14 @@ namespace BigMagnifier
                                 }
                                 return new IntPtr(1);
                             }
+                            break;
+
+                        case Native.WM_MOUSEMOVE:
+                            // 固定時游標移進放大鏡：照「放大後的座標」移動真正的滑鼠（自己 SetCursorPos 的不處理）
+                            if ((state == State.Pinned || (state == State.Pending && wasPinned)) &&
+                                (info.flags & Native.LLMHF_INJECTED) == 0 &&
+                                lens.HandlePinnedMove(new Point(info.pt.x, info.pt.y)))
+                                return new IntPtr(1);
                             break;
 
                         case Native.WM_MOUSEWHEEL:
@@ -484,6 +496,8 @@ namespace BigMagnifier
             if (hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
             if (keyHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(keyHook); keyHook = IntPtr.Zero; }
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
+            lens.HideLens();
+            CursorHider.Restore();
             lens.Close();
             base.ExitThreadCore();
         }
@@ -506,6 +520,19 @@ namespace BigMagnifier
         Size regionSize = Size.Empty;
         readonly Font labelFont = new Font("Microsoft JhengHei UI", 28f, FontStyle.Bold);
 
+        // 目前的位置與放大範圍
+        int gLx, gLy, gW, gH, gSx, gSy, gSw, gSh;
+        bool gCircle;
+        // 固定後被拖到別處的鏡片位置
+        bool hasLensPos;
+        Point lensPos;
+        // 游標在固定的放大鏡裡：畫面上的箭頭位置 v、真正的滑鼠位置 mapReal
+        bool mapping;
+        Point v, mapReal;
+        // 拖拉移動用的把手
+        readonly HandleForm handle;
+        public bool Dragging;
+
         public Lens()
         {
             FormBorderStyle = FormBorderStyle.None;
@@ -519,6 +546,8 @@ namespace BigMagnifier
             frameTimer = new Timer();
             frameTimer.Interval = 30;
             frameTimer.Tick += delegate { UpdateFrame(); };
+
+            handle = new HandleForm(this);
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -553,8 +582,12 @@ namespace BigMagnifier
 
         public void HideLens()
         {
+            ExitMapping();
             frameTimer.Stop();
             Hide();
+            handle.Hide();
+            Dragging = false;
+            hasLensPos = false;
             pinned = false;
             frozen = false;
             if (shot != null) { shot.Dispose(); shot = null; }
@@ -573,6 +606,7 @@ namespace BigMagnifier
             pinned = true;
             frozen = true;
             frozenAt = center;
+            hasLensPos = false;
             ShowLens();
             ShowLabel("已固定\n長按右鍵關閉", 2500);
         }
@@ -582,9 +616,81 @@ namespace BigMagnifier
         {
             pinned = value;
             frozen = value;
+            hasLensPos = false;
             if (value) frozenAt = Cursor.Position;
+            else handle.Hide();
             if (Visible) UpdateFrame();
             Invalidate();
+        }
+
+        // ── 固定時：游標移進放大鏡就照「放大後的座標」操作 ──
+        // 回傳 true＝這次滑鼠移動由我們處理（吃掉）
+        public bool HandlePinnedMove(Point pt)
+        {
+            if (!Visible || !pinned || Dragging) return false;
+            if (mapping)
+            {
+                int dx = pt.X - mapReal.X, dy = pt.Y - mapReal.Y;
+                if (dx == 0 && dy == 0) return true;
+                v = new Point(v.X + dx, v.Y + dy);
+                if (!InsideLens(v, 0))
+                {
+                    ExitMapping();
+                    return true;
+                }
+                WarpMapped();
+                return true;
+            }
+            if (InsideLens(pt, 6) && !(handle.Visible && handle.Bounds.Contains(pt)))
+            {
+                mapping = true;
+                v = pt;
+                CursorHider.Hide();
+                WarpMapped();
+                return true;
+            }
+            return false;
+        }
+
+        void WarpMapped()
+        {
+            float fx = (float)gW / gSw, fy = (float)gH / gSh;
+            mapReal = new Point((int)Math.Round(gSx + (v.X - gLx) / fx), (int)Math.Round(gSy + (v.Y - gLy) / fy));
+            Native.SetCursorPos(mapReal.X, mapReal.Y);
+            Invalidate();
+        }
+
+        // 離開放大鏡：真正的滑鼠回到畫面上箭頭的位置
+        public void ExitMapping()
+        {
+            if (!mapping) return;
+            mapping = false;
+            Native.SetCursorPos(v.X, v.Y);
+            CursorHider.Restore();
+            Invalidate();
+        }
+
+        bool InsideLens(Point p, int inset)
+        {
+            if (gW <= 0) return false;
+            if (gCircle)
+            {
+                float rx = gW / 2f - inset, ry = gH / 2f - inset;
+                if (rx <= 0 || ry <= 0) return false;
+                float nx = (p.X - (gLx + gW / 2f)) / rx, ny = (p.Y - (gLy + gH / 2f)) / ry;
+                return nx * nx + ny * ny <= 1;
+            }
+            return p.X >= gLx + inset && p.X < gLx + gW - inset && p.Y >= gLy + inset && p.Y < gLy + gH - inset;
+        }
+
+        // 把手拖拉：移動鏡片（放大的區域不變）
+        public Point LensLocation { get { return new Point(gLx, gLy); } }
+
+        public void MoveLensTo(Point p)
+        {
+            hasLensPos = true;
+            lensPos = p;
+            UpdateFrame();
         }
 
         public void ShowLabel(string text, int ms)
@@ -633,6 +739,13 @@ namespace BigMagnifier
             }
             lx = Clamp(lx, scr.Left, scr.Right - w);
             ly = Clamp(ly, scr.Top, scr.Bottom - h);
+            if (pinned && hasLensPos)
+            {
+                Rectangle vs = SystemInformation.VirtualScreen;
+                lx = Clamp(lensPos.X, vs.Left, vs.Right - w);
+                ly = Clamp(lensPos.Y, vs.Top, vs.Bottom - h);
+            }
+            gLx = lx; gLy = ly; gW = w; gH = h; gSx = sx; gSy = sy; gSw = sw; gSh = sh; gCircle = circle;
 
             if (shot == null || shot.Width != sw || shot.Height != sh)
             {
@@ -670,6 +783,7 @@ namespace BigMagnifier
 
             Native.SetWindowPos(Handle, Native.HWND_TOPMOST, lx, ly, w, h,
                 Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+            if (pinned) handle.PlaceAbove(new Rectangle(lx, ly, w, h));
             Invalidate();
         }
 
@@ -690,11 +804,12 @@ namespace BigMagnifier
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.DrawImage(shot, new Rectangle(0, 0, W, H), 0, 0, shot.Width, shot.Height, GraphicsUnit.Pixel, edgeFix);
 
-                // 畫一個小箭頭標出滑鼠位置（固定時滑鼠可能不在範圍內）
-                if (cursorVisibleInShot)
+                // 畫一個小箭頭標出滑鼠位置：游標在固定的放大鏡裡時畫在「放大後的位置」
+                if (mapping || cursorVisibleInShot)
                 {
                     float sxScale = (float)W / shot.Width, syScale = (float)H / shot.Height;
-                    float mx = cursorInShot.X * sxScale, my = cursorInShot.Y * syScale;
+                    float mx = mapping ? v.X - gLx : cursorInShot.X * sxScale;
+                    float my = mapping ? v.Y - gLy : cursorInShot.Y * syScale;
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     PointF[] arrow =
                     {
@@ -730,6 +845,112 @@ namespace BigMagnifier
                 using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     g.DrawString(text, labelFont, Brushes.Yellow, box, fmt);
             }
+        }
+    }
+
+    // ───────────────────────── 固定時的拖拉把手 ─────────────────────────
+    class HandleForm : Form
+    {
+        readonly Lens lens;
+        bool dragging;
+        Point dragStart, lensStart;
+
+        public HandleForm(Lens lens)
+        {
+            this.lens = lens;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(0, 140, 60);
+            ForeColor = Color.White;
+            Font = new Font("Microsoft JhengHei UI", 16f, FontStyle.Bold);
+            Text = "✥ 拖我移動";
+            Size = new Size(190, 44);
+            Cursor = Cursors.SizeAll;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
+        public void PlaceAbove(Rectangle lensRect)
+        {
+            int x = lensRect.X + (lensRect.Width - Width) / 2;
+            int y = lensRect.Y - Height - 6;
+            if (y < Screen.FromRectangle(lensRect).Bounds.Top) y = lensRect.Y + 6;
+            Location = new Point(x, y);
+            if (!Visible) Show();
+            Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                Native.SWP_NOACTIVATE | Native.SWP_NOMOVE | Native.SWP_NOSIZE);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            using (var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                e.Graphics.DrawString(Text, Font, Brushes.White, ClientRectangle, fmt);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            dragging = true;
+            lens.Dragging = true;
+            dragStart = Cursor.Position;
+            lensStart = lens.LensLocation;
+            Capture = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            Point c = Cursor.Position;
+            lens.MoveLensTo(new Point(lensStart.X + c.X - dragStart.X, lensStart.Y + c.Y - dragStart.Y));
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (!dragging) return;
+            dragging = false;
+            lens.Dragging = false;
+            Capture = false;
+        }
+    }
+
+    // ───────────────────────── 暫時隱藏系統游標 ─────────────────────────
+    // 游標在固定的放大鏡裡時，真正的滑鼠在「放大後對應的位置」，系統游標要藏起來，
+    // 改由放大鏡畫箭頭。用空白游標暫時替換，SPI_SETCURSORS 會還原成使用者的游標設定。
+    static class CursorHider
+    {
+        static readonly uint[] Ids = { 32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651 };
+        static bool hidden;
+
+        public static void Hide()
+        {
+            if (hidden) return;
+            hidden = true;
+            var andMask = new byte[32 * 4];
+            var xorMask = new byte[32 * 4];
+            for (int i = 0; i < andMask.Length; i++) andMask[i] = 0xFF;
+            foreach (uint id in Ids)
+            {
+                IntPtr blank = Native.CreateCursor(IntPtr.Zero, 0, 0, 32, 32, andMask, xorMask);
+                if (blank != IntPtr.Zero) Native.SetSystemCursor(blank, id);   // SetSystemCursor 會接手並釋放 blank
+            }
+        }
+
+        public static void Restore()
+        {
+            hidden = false;
+            Native.SystemParametersInfo(Native.SPI_SETCURSORS, 0, IntPtr.Zero, 0);
         }
     }
 
@@ -835,6 +1056,9 @@ namespace BigMagnifier
         public const int WM_RBUTTONDOWN = 0x0204;
         public const int WM_RBUTTONUP = 0x0205;
         public const int WM_MOUSEWHEEL = 0x020A;
+        public const int WM_MOUSEMOVE = 0x0200;
+        public const uint LLMHF_INJECTED = 0x01;
+        public const uint SPI_SETCURSORS = 0x0057;
 
         public const uint INPUT_MOUSE = 0;
         public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -849,6 +1073,8 @@ namespace BigMagnifier
         public const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
 
@@ -908,6 +1134,18 @@ namespace BigMagnifier
 
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CreateCursor(IntPtr hInst, int xHotSpot, int yHotSpot, int nWidth, int nHeight, byte[] pvANDPlane, byte[] pvXORPlane);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetSystemCursor(IntPtr hcur, uint id);
+
+        [DllImport("user32.dll")]
+        public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
 
         [DllImport("user32.dll")]
         static extern bool SetProcessDpiAwarenessContext(IntPtr value);
